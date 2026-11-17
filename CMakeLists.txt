@@ -190,7 +190,7 @@ if(BUILD_TESTING)
                 ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_sampling.py --bin-dir $<TARGET_FILE_DIR:tidal-cli>)
             set_tests_properties(sampling PROPERTIES TIMEOUT 180)
             if(TARGET tidal-server)
-                # CPU: sequential reference path; CUDA: hybrid, layer-major and GPU KV prefill.
+                # CPU: sequential reference path; GPU: hybrid, layer-major and GPU KV prefill.
                 add_test(NAME vision-cpu COMMAND ${Python3_EXECUTABLE}
                     ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_vision.py --bin-dir $<TARGET_FILE_DIR:tidal-vision> --backend cpu)
                 set_tests_properties(vision-cpu PROPERTIES TIMEOUT 300)
@@ -213,6 +213,27 @@ if(BUILD_TESTING)
                 ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_reference.py
                 --bin-dir $<TARGET_FILE_DIR:tidal-cli>)
             set_tests_properties(numerical-reference PROPERTIES TIMEOUT 180)
+            if(TIDAL_VULKAN)
+                # Vulkan runtime checks need a Vulkan device; they carry the label
+                # "vulkan" (ctest -L vulkan runs them, -LE vulkan skips them).
+                foreach(check IN ITEMS reference:test_reference.py:300 prefill:test_prefill.py:600
+                        residency:test_residency.py:180 sampling:test_sampling.py:300 qwen35:test_qwen35.py:300
+                        moe:test_moe.py:300 quantization:test_quant.py:900 gpu-kv:test_gpu_kv.py:900
+                        speculative:test_speculative.py:600 benchmark:test_benchmark.py:300)
+                    string(REPLACE ":" ";" check "${check}")
+                    list(GET check 0 name)
+                    list(GET check 1 script)
+                    list(GET check 2 timeout)
+                    add_test(NAME vulkan-${name} COMMAND ${Python3_EXECUTABLE}
+                        ${CMAKE_CURRENT_SOURCE_DIR}/tests/${script} --bin-dir $<TARGET_FILE_DIR:tidal-cli> --backend vulkan)
+                    set_tests_properties(vulkan-${name} PROPERTIES TIMEOUT ${timeout} LABELS vulkan)
+                endforeach()
+                if(TARGET tidal-server)
+                    add_test(NAME vulkan-vision COMMAND ${Python3_EXECUTABLE}
+                        ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_vision.py --bin-dir $<TARGET_FILE_DIR:tidal-vision> --backend vulkan)
+                    set_tests_properties(vulkan-vision PROPERTIES TIMEOUT 300 LABELS vulkan)
+                endif()
+            endif()
         else()
             message(STATUS "NumPy unavailable: numerical-reference test not registered")
         endif()

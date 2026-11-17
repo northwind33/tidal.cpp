@@ -113,13 +113,32 @@ def flash_attention_reference(q, keys, values, scale):
     return output / denominator
 
 
+def vulkan_matmul(reference, name, x, expert=None):
+    # Pinned Vulkan with KHR cooperative matrices and without the integer-dot
+    # shaders: up to eight columns multiply the stored (dequantized) weights by
+    # F32 activations, except that BF16 expert matvecs round activations to
+    # BF16. Wider batches round both operands to FP16, or only the activations
+    # to BF16 for BF16 weights, and accumulate in F32.
+    columns = reference.prefill_columns
+    if name.startswith("head.") or name == "output.weight":
+        columns = getattr(reference, "prefill_head_columns", columns)
+    weight = reference.w[name] if expert is None else reference.w[name][expert]
+    bf16_weight = reference.types[name] == 30
+    if columns > 8 and not bf16_weight:
+        weight, x = (v.astype(np.float16).astype(np.float32) for v in (weight, x))
+    elif bf16_weight and (columns > 8 or expert is not None):
+        x = bf16(x)
+    return weight @ x
+
+
 class Reference:
     def __init__(self, path, backend="cpu", kv_type="bf16"):
         assert kv_type in ('fp16', 'bf16')
         self.kv_round = bf16 if kv_type == 'bf16' else lambda x: x.astype(np.float16).astype(np.float32)
-        if backend not in ("cpu", "cuda"):
+        if backend not in ("cpu", "cuda", "vulkan"):
             raise ValueError(f"Unknown reference backend: {backend}")
         self.backend = backend
+        self.gpu = backend != "cpu"
         self.prefill_columns = 0
         self.gpu_attention = False
         self.quantized = {}
@@ -158,6 +177,8 @@ class Reference:
         # CPU dot products convert them to the weight's floating-point type.
         kind = self.types[name]
         x = np.asarray(x, dtype=np.float32)
+        if self.backend == "vulkan":
+            return vulkan_matmul(self, name, x, expert)
         if kind == 1 and (self.backend == "cpu" or expert is not None):
             x = x.astype(np.float16).astype(np.float32)
         elif kind == 30 and (self.backend == "cpu" or expert is not None):
@@ -347,7 +368,7 @@ class Reference:
         values = np.stack(state["values"])[selected]
         # Layer-major prefill attends with FP16 FlashAttention; hybrid batches
         # attend on the CPU KV like decode.
-        if self.backend == "cuda" and self.prefill_columns > 8 and not self.gpu_attention and \
+        if self.gpu and self.prefill_columns > 8 and not self.gpu_attention and \
                 not getattr(self, "cpu_batch_attention", False):
             q = q.astype(np.float16).astype(np.float32)
             keys = keys.astype(np.float16).astype(np.float32)

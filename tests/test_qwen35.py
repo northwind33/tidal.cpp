@@ -73,21 +73,33 @@ def fixture(tied=True, explicit=False, mtp=False):
     return metadata,tensors
 
 
+LABELS={'cpu':'CPU','cuda':'CUDA','vulkan':'Vulkan'}
+
+
 def placement(data, c, count, backend, recurrent):
     assert data['architecture']=='qwen35' and data['attention_kind']=='full'
     assert data['attention_backend']=='CPU' and data['kv_type']=='BF16'
-    assert data['backend'].startswith('CUDA' if backend=='cuda' else 'CPU')
+    assert data['backend'].startswith(LABELS[backend])
     attn = sum(not x for x in recurrent); s=data['statistics']
-    prefill=s.get('prefill_tokens',0) if backend=='cuda' else 0
-    assert s['full_attention_calls']==attn*(count-prefill) and s['sparse_attention_calls']==0
+    # A GPU backend batches the prompt (hybrid batch: CPU attention over all of
+    # it); the CPU reference decodes it token by token.
+    execution=data['prefill']['execution']
+    assert execution==('sequential_reference' if backend=='cpu' else 'hybrid_batch')
+    prompt=s['prefill_tokens'] if backend!='cpu' else 0; generated=count-prompt
+    assert s['full_attention_calls']==attn*count and s['sparse_attention_calls']==0
+    assert not s['prefill_layers'] and not s['prefill_kv_to_host_bytes']
     q=c['attention.head_count']*c['attention.key_length'];kv=c['attention.head_count_kv']*c['attention.key_length']
-    down=4*count*(c['vocab']+attn*(q+2*kv)) if backend=='cuda' else 0
-    up=4*count*(1+attn*(2+q)) if backend=='cuda' else 0
-    if backend=='cuda': down += 12*len(data['generated'])
-    if prefill:
-        down=4*((count+1)*c['vocab']+1+attn*(count-prefill)*(q+2*kv)) + 4*prefill*kv*attn + 12*len(data['generated'])
-        up=4*(count+attn*(2*count+(count-prefill)*q))
-        assert s['prefill_kv_to_host_bytes']==4*prefill*kv*attn
+    down=up=0
+    if backend!='cpu':
+        # Q|K|V of every position, captured logits (all prompt positions, the
+        # single-column head of the last one, then each generated position),
+        # one finite flag per batch and per reused decode step, and the device
+        # sampler's 12-byte result when there is one.
+        sampler=12*len(data['generated']) if data['sampling_backend']!='CPU' else 0
+        down=4*((count+(prompt>1))*c['vocab']+1+attn*count*(q+2*kv)+generated)+sampler
+        # Prompt: token ids, Q and K RoPE positions and the attention output per
+        # layer. Reused decode steps: a token, three scalars and the attention output.
+        up=4*(prompt+attn*prompt*(2+q)+generated+attn*generated*(3+q))
     assert s['device_to_host_bytes']==down and s['host_to_device_bytes']==up, (s,down,up)
     for pos,step in enumerate(data['trace']):
         assert step['selections']==[dict(layer=i,tokens=list(range(pos+1))) for i,r in enumerate(recurrent) if not r]
@@ -95,7 +107,7 @@ def placement(data, c, count, backend, recurrent):
 
 def profile_placement(events, backend):
     nodes=[e for e in events if e['cat']=='node']
-    assert nodes and all(e['args']['backend'].startswith('CUDA' if backend=='cuda' else 'CPU') for e in nodes)
+    assert nodes and all(e['args']['backend'].startswith(LABELS[backend]) for e in nodes)
     assert not any(e['args']['phase'].startswith('qsa') for e in events)
     for name in ['qk','softmax','weighted_v']:
         assert any(e['name']==name and e['args']['phase']=='full.attention' and e['args']['backend']=='CPU' for e in events)
@@ -105,7 +117,7 @@ def profile_placement(events, backend):
 
 def main():
     parser=argparse.ArgumentParser();parser.add_argument('--bin-dir',type=Path,required=True)
-    parser.add_argument('--backend',choices=['cpu','cuda'],default='cpu');args=parser.parse_args();b=args.bin_dir
+    parser.add_argument('--backend',choices=['cpu','cuda','vulkan'],default='cpu');args=parser.parse_args();b=args.bin_dir
     with tempfile.TemporaryDirectory(prefix='tidal-qwen35-') as directory:
         root=Path(directory)
         for label,kwargs in [('tied',{}),('mask-untied-mtp',dict(tied=False,explicit=True,mtp=True))]:
@@ -119,10 +131,15 @@ def main():
             expected_params=sum(t.size for n,t in tensors.items() if not n.startswith('blk.4.'))
             assert data['model']['parameters']==expected_params
             for i,token in enumerate(PROMPT+data['generated']):
+                # GPU backends batch the prompt (hybrid batch: batched matrices,
+                # CPU attention); the last prompt position uses a single-column head.
+                ref.prefill_columns=len(PROMPT) if args.backend!='cpu' and i<len(PROMPT) else 0
+                ref.cpu_batch_attention=True
+                ref.prefill_head_columns=ref.prefill_columns if i!=len(PROMPT)-1 else 0
                 expected,selected=ref.decode(token);actual=np.asarray(data['trace'][i]['logits'])
-                tolerance=2e-3 if args.backend=='cuda' else 4e-4
+                tolerance={'cpu':4e-4,'cuda':2e-3,'vulkan':8e-3}[args.backend]
                 np.testing.assert_allclose(actual,expected,atol=tolerance,rtol=tolerance,err_msg=f'{label} token {i}')
-                assert np.linalg.norm(actual-expected)/np.linalg.norm(expected)<.002
+                assert np.linalg.norm(actual-expected)/np.linalg.norm(expected)<(.006 if args.backend=='vulkan' else .002)
                 if len(PROMPT)-1<=i<27:assert int(expected.argmax())==data['generated'][i-len(PROMPT)+1]
             run(b/'tidal-state-test',model,args.backend)
             print(f'{label}: independent logits, tiled GDN heads, full causal KV, transfer bytes and reset passed',flush=True)

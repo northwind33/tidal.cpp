@@ -5,7 +5,7 @@ import json
 import struct
 import tempfile
 from pathlib import Path
-from test_reference import run, check_trace, check_placement, Reference, read_gguf, PROMPT, TOLERANCES, np
+from test_reference import run, check_trace, check_placement, Reference, read_gguf, PROMPT, TOLERANCES, LABELS, np
 
 
 def check_experts(binary, model, backend):
@@ -31,7 +31,7 @@ def check_experts(binary, model, backend):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--bin-dir", type=Path, required=True)
-    parser.add_argument("--backend", choices=["cpu", "cuda"], default="cpu")
+    parser.add_argument("--backend", choices=["cpu", "cuda", "vulkan"], default="cpu")
     args = parser.parse_args()
     b = args.bin_dir
     with tempfile.TemporaryDirectory(prefix="tidal-moe-") as tmp:
@@ -78,7 +78,7 @@ def main():
         nodes = [e for e in profile["events"] if e["cat"] == "node"]
         assert any(e["args"]["op"] == "MUL_MAT_ID" for e in nodes)
         assert profile["logits_max_abs_vs_baseline"] < 5e-4
-        assert all(e["args"]["backend"].startswith("CUDA" if args.backend == "cuda" else "CPU") for e in nodes)
+        assert all(e["args"]["backend"].startswith(LABELS[args.backend]) for e in nodes)
     print("MoE metadata rejection and profiler checks passed")
 
 
