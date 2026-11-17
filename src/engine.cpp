@@ -97,8 +97,11 @@ public:
     ggml_tensor * finite = nullptr;
     int kv_padded = 0;
     // Reusable CPU-KV decode segments: one I32 input carries the per-token
-    // scalars {position, index-cache row, raw-index ring row, block start}.
-    ggml_tensor * scalars = nullptr;
+    // scalars {position, index-cache row, raw-index ring row}, another the
+    // MRoPE position {t, h, w, t} of the current block's first token. RoPE
+    // positions must start a buffer-aligned tensor: Vulkan's RoPE ignores the
+    // offset of a position view that is not aligned to its storage buffer.
+    ggml_tensor * scalars = nullptr, * block_positions = nullptr;
     ggml_tensor * block_mask = nullptr;   // 0 for complete QSA blocks, -inf beyond
     int qsa_padded = 0;                   // scored block count, fixed per graph
     ggml_tensor * input(ggml_type type, int64_t n) {
@@ -907,9 +910,10 @@ struct Engine::Impl {
                                                            size_t(i) * c.index_dim * sizeof(float)));
             pooled = ggml_scale(g.c(), pooled, 1.0f / c.block_size);
             // Block keys rotate at the MRoPE position of the block's first token,
-            // which may be an image position (scalars 3-6: t, h, w, t).
+            // which may be an image position.
+            if (!g.block_positions) g.block_positions = g.input(GGML_TYPE_I32, 4);
             pooled = rope_multi(g, ggml_reshape_3d(g.c(), norm(g, pooled, p + "index.k_norm"), c.index_dim, 1, 1),
-                                ggml_view_1d(g.c(), g.scalars, 4, 3 * sizeof(int32_t)));
+                                g.block_positions);
             g.add(ggml_set_rows(g.c(), s.index_cache, ggml_reshape_2d(g.c(), pooled, c.index_dim, 1), scalar(1)));
             g.add(ggml_set_rows(g.c(), s.raw_index, ggml_reshape_2d(g.c(), raw, c.index_dim, 1), scalar(2)));
             ggml_tensor * top = nullptr, * scores = nullptr;
@@ -2221,8 +2225,8 @@ struct Engine::Impl {
         auto & g = *seg.g;
         const bool reusable = padded >= 0;
         if (reusable) {
-            // {rope position, index-cache row, raw-index ring row, block start t, h, w, t, pad}
-            g.scalars = g.input(GGML_TYPE_I32, 8);
+            // {rope position, index-cache row, raw-index ring row}
+            g.scalars = g.input(GGML_TYPE_I32, 3);
             g.position_input = ggml_view_1d(g.c(), g.scalars, 1, 0);
             g.qsa_padded = padded;
             if (padded > 0) { g.block_mask = g.input(GGML_TYPE_F32, padded); ggml_set_output(g.block_mask); }
@@ -2309,12 +2313,13 @@ struct Engine::Impl {
             hybrid.complete = complete;
         }
         const auto block = rope_entry(sparse ? position / c.block_size * c.block_size : 0);
-        const int32_t scalars[8] = {rope_entry(position)[0], sparse ? position / c.block_size : 0, sparse ? position % c.block_size : 0,
-                                    block[0], block[1], block[2], block[0], 0};
+        const int32_t scalars[3] = {rope_entry(position)[0], sparse ? position / c.block_size : 0, sparse ? position % c.block_size : 0};
+        const int32_t block_positions[4] = {block[0], block[1], block[2], block[0]};
         std::vector<float> output;
         for (size_t i = 0; i < hybrid.segments.size(); ++i) {
             auto & seg = hybrid.segments[i];
             seg.g->put(seg.g->scalars, scalars, sizeof(scalars));
+            if (seg.g->block_positions) seg.g->put(seg.g->block_positions, block_positions, sizeof(block_positions));
             if (i == 0) seg.g->put(seg.g->token_input, &token, sizeof(token));
             else seg.g->put(seg.input, output.data(), output.size() * sizeof(float));
             seg.g->launch();
