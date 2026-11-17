@@ -86,9 +86,12 @@ used. Model graph completion precedes sampling. This is a correctness-oriented
 implementation: probabilistic sampling currently sorts the full vocabulary even
 when k is small. It does not implement vLLM's fused rejection-sampling algorithms.
 
-HIP, SYCL and Vulkan sampling implementations are not provided. Their future
-implementations can reuse policy, history, RNG and the independent distribution
-tests. CUDA pointers, streams and CUB stay inside the CUDA implementation; adding a
+HIP, SYCL and Vulkan sampling implementations are not provided. With
+`--backend vulkan` the CLI, benchmark and server default to the CPU sampler, which
+downloads the F32 vocabulary per draw; a library caller sets
+`SamplingConfig::backend = SamplingBackend::CPU` (requesting the device sampler on
+Vulkan is an error). Future device implementations can reuse policy, history, RNG
+and the independent distribution tests. CUDA pointers, streams and CUB stay inside the CUDA implementation; adding a
 new device requires adapting the tensor/storage interface as well as its kernels.
 CPU sampling remains usable for bring-up and comparison. Grammar constraints,
 logit bias and speculative/batched sampling are outside this implementation.

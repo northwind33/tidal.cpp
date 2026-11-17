@@ -17,6 +17,12 @@ python3 tests/test_prefill.py --bin-dir build/dev-cuda/bin --backend cuda
 python3 tests/test_residency.py --bin-dir build/dev-cuda/bin --backend cuda
 ```
 
+Every suite above also accepts `--backend vulkan` (with a `TIDAL_VULKAN` build such
+as `dev-vulkan`), as do `test_sampling.py`, `test_gpu_kv.py`, `test_speculative.py`,
+`test_vision.py`, `test_benchmark.py` and `test_qwen35_real.py`. A Vulkan build
+registers them in CTest with the label `vulkan`; `ctest -L vulkan` runs them and
+`ctest -LE vulkan` skips them where no Vulkan device exists.
+
 CTest's numerical reference suite uses CPU execution, including in a CUDA build.
 The explicit Python commands exercise GPU batch prefill followed by CUDA
 model/indexer graphs with CPU attention during decoding.
@@ -140,6 +146,16 @@ Exact transfer accounting ensures routing does not introduce host round-trips.
 - ggml's CUDA fast-math build turns Q8_1 division into reciprocal multiplication.
   The oracle follows that operation order; the hardware's approximate reciprocal
   is not promised bit-identical to NumPy at every quantization boundary.
+- Vulkan (without the integer-dot shaders) dequantizes Q4/Q8 weights; matrix
+  products of at most eight columns consume F32 activations, except BF16 expert
+  matvecs, which round activations to BF16. Wider products round both operands
+  to FP16, or the activations to BF16 for BF16 weights, and accumulate in F32.
+  The oracle's `vulkan_matmul` models these rules. Batched/single-token tolerances
+  are 0.012 instead of CUDA's 0.004, and the real Qwen3.5 BF16 trajectory bound is
+  2% NRMSE instead of 0.5%. Where two oracle logits are closer than the tolerance,
+  either greedy choice is accepted. Persistent GPU KV tests allow QSA top-k
+  boundary drift between batched and single-token scoring on at most 1% of the
+  compared positions with Vulkan, with the same budget and causality.
 
 `tidal-matvec-test` runs native ggml matvecs on GGUF weights and F32 vectors supplied
 by Python. It checks five representative matrices per format with zero blocks,
@@ -157,7 +173,7 @@ python3 tests/test_reference.py --bin-dir build/dev-cuda/bin --backend cuda --fo
 Core tests cover incomplete tails, block expansion, stable softmax, grouped KV
 heads, selected-only V aggregation and stale-KV exclusion after reset. CLI tests
 cover invalid inputs, capacity limits, malformed/truncated GGUF and strict CUDA
-rejection. Dev Container regression tests stub GPU preflight commands; they do
+and Vulkan device rejection. Dev Container regression tests stub GPU preflight commands; they do
 not establish GPU correctness.
 
 ## Placement and CI
@@ -176,6 +192,8 @@ the complete causal prefix, and its GDN state remains on the backend.
 
 The GitHub CUDA job builds SM 7.5 and runs numerical tests in CPU mode on GPU-less
 runners. It uses `GGML_CUDA_NO_VMM=ON` to avoid a host-driver linking dependency.
+The Vulkan job compiles the Vulkan backend and its shaders and runs the tests
+without the `vulkan` label.
 The GPU development container uses normal VMM and host drivers supplied by
 NVIDIA Container Toolkit. Real GPU validation is a separate explicit test run.
 
