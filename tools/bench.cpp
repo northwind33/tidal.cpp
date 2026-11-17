@@ -105,11 +105,11 @@ int main(int argc, char ** argv) {
         Args args(argc, argv, prefill_options(sampling_options({"--help", "--model", "--backend", "--device", "--threads", "--prompt", "--tokens",
                               "--steps", "--warmup", "--repetitions", "--profile", "--profile-limit", "--nvtx", "--json", "--trace", "--label", "--context"})));
         if (!args.get("--help").empty()) {
-            std::cout << "tidal-bench --model MODEL [--backend cuda|cpu] [--prompt 24 | --tokens 1,2,3]\n"
+            std::cout << "tidal-bench --model MODEL [--backend cuda|vulkan|cpu] [--prompt 24 | --tokens 1,2,3]\n"
                          "  [--steps 32] [--warmup 1] [--repetitions 5] [--threads 4] [--device 0] [--context N]\n"
                          "  [--profile off|phases|nodes] [--profile-limit 500000] [--nvtx 0|1] [--json result.json] [--trace trace.json] [--label NAME]\n"
                          "Throughput excludes model load/reset/warmup. Profiling uses a separate replay.\n"
-                         "Nodes mode disables fusion and synchronizes each ggml op; timings are host wall time, not CUDA event time.\n";
+                         "Nodes mode disables fusion and synchronizes each ggml op; timings are host wall time, not device event time.\n";
             sampling_help(std::cout);
             prefill_help(std::cout);
             return 0;

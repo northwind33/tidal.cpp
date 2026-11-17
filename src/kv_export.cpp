@@ -1,19 +1,15 @@
 #include "kv_export.hpp"
-#ifdef TIDAL_CUDA
-#include "ggml-cuda.h"
-#endif
+#include "device.hpp"
+#include "ggml-cpu.h"
 #include <algorithm>
 
 namespace tidal {
-KVExporter::KVExporter(int device, Statistics & stats, Profiler & profiler)
+KVExporter::KVExporter(ggml_backend_t backend, Statistics & stats, Profiler & profiler)
     : host_type_(nullptr), stats_(stats), profiler_(profiler) {
-#ifdef TIDAL_CUDA
-    transfer_.reset(ggml_backend_cuda_init(device));
-    host_type_ = ggml_backend_cuda_host_buffer_type();
-#else
-    (void) device;
-#endif
-    if (!transfer_ || !host_type_) throw std::runtime_error("GPU KV export requires a CUDA build and device");
+    if (ggml_backend_is_cpu(backend)) throw std::runtime_error("GPU KV export requires a GPU backend");
+    transfer_ = init_transfer_backend(backend);
+    host_type_ = host_buffer_type(backend);
+    if (!transfer_ || !host_type_) throw std::runtime_error("Cannot create the KV export stream or its pinned host memory");
 }
 KVExporter::~KVExporter() {
     // A failure must not destroy a source buffer while its transfer is in flight.

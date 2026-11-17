@@ -21,7 +21,8 @@ class KVExporter {
     std::mutex stream_mutex_;
     void finish_front();
 public:
-    KVExporter(int device, Statistics &, Profiler &);
+    // Exports from the device of `backend` on a transfer stream of its own.
+    KVExporter(ggml_backend_t backend, Statistics &, Profiler &);
     ~KVExporter();
     void enqueue(std::shared_ptr<void> owner, ggml_tensor * keys, ggml_tensor * values,
                  SparseAttention & destination, int start, int count, int layer);

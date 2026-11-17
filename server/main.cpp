@@ -47,7 +47,7 @@ int main(int argc, char ** argv) {
         if (!args.get("--help").empty()) {
             std::cout <<
                 "tidal-server --model MODEL.gguf [--host 127.0.0.1] [--port 8080] [--alias NAME] [--api-key KEY]\n"
-                "  [--backend cuda|cpu] [--device 0] [--threads 4] [--context N]\n"
+                "  [--backend cuda|vulkan|cpu] [--device 0] [--threads 4] [--context N]\n"
                 "  [--draft-tokens 0] [--mtp mtp|SIDECAR.gguf] [--thinking auto|on|off]\n"
                 "  [--chat-template auto|chatml|qwen35|qwen38] [--n-predict -1] [--webui 1]\n"
                 "  [--sampler device|cpu] [--temp T] [--top-k K] [--top-p P] [--min-p P] [--repeat-penalty R]\n"
@@ -77,7 +77,8 @@ int main(int argc, char ** argv) {
         options.device = args.integer("--device", 0);
         options.threads = args.integer("--threads", 4);
         options.context = args.integer("--context", 0);
-        const auto sampler = args.get("--sampler", "device");
+        // Vulkan has no device sampler: its default is the CPU sampler.
+        const auto sampler = args.get("--sampler", options.backend == "vulkan" ? "cpu" : "device");
         if (sampler == "cpu") options.sampling.backend = tidal::SamplingBackend::CPU;
         else if (sampler != "device") throw std::invalid_argument("--sampler must be device or cpu");
         configure_prefill(args, options);

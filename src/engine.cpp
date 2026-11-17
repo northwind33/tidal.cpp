@@ -5,10 +5,8 @@
 #include "kv_export.hpp"
 #include "profiler.hpp"
 #include "vision.hpp"
+#include "device.hpp"
 #include "ggml-cpu.h"
-#ifdef TIDAL_CUDA
-#include "ggml-cuda.h"
-#endif
 
 #include <algorithm>
 #include <array>
@@ -34,27 +32,11 @@ Context context(size_t bytes) {
 Backend make_backend(const Options & opts) {
     if (opts.kv_placement != KVPlacement::CPU && opts.kv_placement != KVPlacement::GPU)
         throw std::invalid_argument("Invalid KV placement");
-    if (opts.kv_placement == KVPlacement::GPU && opts.backend != "cuda")
-        throw std::invalid_argument("GPU KV placement requires --backend cuda; no CPU fallback");
+    if (opts.kv_placement == KVPlacement::GPU && !gpu_backend(opts.backend))
+        throw std::invalid_argument("GPU KV placement requires a GPU backend (--backend cuda or vulkan); no CPU fallback");
     if (opts.threads < 1 || opts.threads > 256 || opts.device < 0)
-        throw std::invalid_argument("Invalid thread count or CUDA device index");
-    ggml_backend_t raw = nullptr;
-    if (opts.backend == "cpu") {
-        raw = ggml_backend_cpu_init();
-        if (raw) ggml_backend_cpu_set_n_threads(raw, opts.threads);
-    } else if (opts.backend == "cuda") {
-#ifdef TIDAL_CUDA
-        if (opts.device >= ggml_backend_cuda_get_device_count())
-            throw std::runtime_error("Requested CUDA device is unavailable; no CPU fallback");
-        raw = ggml_backend_cuda_init(opts.device);
-#else
-        throw std::runtime_error("CUDA was not compiled: rebuild with -DTIDAL_CUDA=ON, or explicitly use --backend cpu for reference testing");
-#endif
-    } else {
-        throw std::invalid_argument("Backend must be cuda or cpu");
-    }
-    if (!raw) throw std::runtime_error("Failed to initialize " + opts.backend + "; no CPU fallback");
-    return Backend(raw, ggml_backend_free);
+        throw std::invalid_argument("Invalid thread count or device index");
+    return init_backend(opts.backend, opts.device, opts.threads);
 }
 
 // Each phase owns its graph storage. All nodes go to one backend; no scheduler
@@ -279,6 +261,8 @@ struct Prepared { ggml_tensor * q, * k, * v, * scores, * top; };
 
 struct Engine::Impl {
     Options options;
+    // The model runs on a GPU backend (CUDA or Vulkan); false for the CPU reference.
+    bool gpu;
     Backend backend;
     Model model;
     Config c;
@@ -354,7 +338,7 @@ struct Engine::Impl {
     std::unique_ptr<Graph> decode_graph;
 
     Impl(const std::string & path, Options opts)
-        : options(std::move(opts)), backend(make_backend(options)), model(path, backend.get(), options.mtp, options.mtp_model), c(model.config),
+        : options(std::move(opts)), gpu(gpu_backend(options.backend)), backend(make_backend(options)), model(path, backend.get(), options.mtp, options.mtp_model), c(model.config),
           profiler(options.profile, options.nvtx, options.profile_event_limit), state_context(context(1024 * 1024)), states(c.layers) {
         if (options.prefill_chunk_tokens < 0 || options.prefill_attention_tile < 0 || options.prefill_attention_tile > 4096 ||
             (options.prefill_precision != PrefillPrecision::FP16 && options.prefill_precision != PrefillPrecision::BF16) ||
@@ -367,7 +351,7 @@ struct Engine::Impl {
         if (options.context) c.context = options.context;
         auto * ctx = state_context.get();
         hidden = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, c.hidden, c.branches);
-        if (options.kv_placement == KVPlacement::CPU && options.backend == "cuda" && options.hybrid_batch_tokens) {
+        if (options.kv_placement == KVPlacement::CPU && gpu && options.hybrid_batch_tokens) {
             const int n = options.hybrid_batch_tokens;
             batch_hidden = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, c.hidden, c.branches, n);
             batch_gate = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, int64_t(c.q_heads) * c.head_dim, n);
@@ -378,7 +362,7 @@ struct Engine::Impl {
         if (options.max_draft_tokens) {
             spec_tokens = options.max_draft_tokens + 1;
             if (!batch_hidden || spec_tokens > options.hybrid_batch_tokens)
-                throw std::invalid_argument("Speculative decoding requires CUDA, CPU KV and hybrid batches of at least max_draft_tokens + 1");
+                throw std::invalid_argument("Speculative decoding requires a GPU backend, CPU KV and hybrid batches of at least max_draft_tokens + 1");
             if (!c.ple.layers.empty()) throw std::invalid_argument("Speculative decoding does not support PLE models");
             for (int i = 0; i < spec_tokens; ++i) spec_logits.push_back(ggml_new_tensor_1d(ctx, GGML_TYPE_F32, c.vocab));
             spec_hidden = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, int64_t(c.hidden) * c.branches, spec_tokens);
@@ -477,7 +461,7 @@ struct Engine::Impl {
     }
     ggml_type cpu_kv_type() const { return options.cpu_kv_precision == CpuKVPrecision::FP16 ? GGML_TYPE_F16 : GGML_TYPE_BF16; }
     Graph graph(const std::string & phase, int layer = -1, int token_offset = 0) {
-        return Graph(prefill_backend ? prefill_backend.get() : backend.get(), stats, options.backend == "cuda", profiler, phase, position + token_offset, layer, prefill_memory);
+        return Graph(prefill_backend ? prefill_backend.get() : backend.get(), stats, gpu, profiler, phase, position + token_offset, layer, prefill_memory);
     }
     // Persistent GPU KV keeps every decode operation on the device, so a token
     // runs as one graph with one synchronization on a reused compute buffer.
@@ -647,7 +631,7 @@ struct Engine::Impl {
     // The state buffer is cleared by reset(), so derived constants are rebuilt there.
     void refresh_derived_weights() {
         if (hc_norm_scaled.empty() && gdn_neg_exp_a.empty()) return;
-        Graph g(backend.get(), stats, options.backend == "cuda", profiler, "init.derived", 0, -1, nullptr, nullptr, 4096);
+        Graph g(backend.get(), stats, gpu, profiler, "init.derived", 0, -1, nullptr, nullptr, 4096);
         for (const auto & [n, t] : hc_norm_scaled) g.add(ggml_cpy(g.c(), ggml_scale(g.c(), weight(n), 1.0f / c.branches), t));
         for (const auto & [l, t] : gdn_neg_exp_a)
             g.add(ggml_cpy(g.c(), ggml_neg(g.c(), ggml_exp(g.c(), weight("blk." + std::to_string(l) + ".gdn.a_log"))), t));
@@ -2003,7 +1987,7 @@ struct Engine::Impl {
         decode_graph.reset();
         hybrid.clear();
         std::vector<Step> result; result.reserve(tokens.size());
-        if (options.backend == "cpu") {
+        if (!gpu) {
             const auto hashes = pending_hash;
             for (size_t i = 0; i < tokens.size(); ++i) {
                 injected_row = injected.empty() ? nullptr : injected[i];
@@ -2021,7 +2005,7 @@ struct Engine::Impl {
             {
                 std::unique_ptr<KVExporter> exporter;
                 if (options.kv_placement == KVPlacement::CPU) {
-                    exporter = std::make_unique<KVExporter>(options.device, stats, profiler);
+                    exporter = std::make_unique<KVExporter>(backend.get(), stats, profiler);
                     memory.reclaim_completed = [&] { exporter->reap(); };
                     memory.wait_transfers = [&] { exporter->finish(); };
                 }
@@ -2119,7 +2103,7 @@ struct Engine::Impl {
         const bool rebuild = !decode_graph || !reusable || decode_graph->kv_padded != padded;
         if (rebuild) {
             decode_graph.reset();
-            decode_graph = std::make_unique<Graph>(backend.get(), stats, options.backend == "cuda", profiler, "decode", position, -1,
+            decode_graph = std::make_unique<Graph>(backend.get(), stats, gpu, profiler, "decode", position, -1,
                                                    nullptr, decode_allocator_get(), 16384);
             auto & g = *decode_graph;
             g.kv_padded = padded;
@@ -2191,7 +2175,7 @@ struct Engine::Impl {
     // (see Graph::scalars); padded is then the scored QSA block count.
     Segment build_segment(int finished, ggml_gallocr * allocator, int32_t token, bool capture, int padded = -1) {
         Segment seg;
-        seg.g = std::make_unique<Graph>(backend.get(), stats, options.backend == "cuda", profiler, "hybrid.segment",
+        seg.g = std::make_unique<Graph>(backend.get(), stats, gpu, profiler, "hybrid.segment",
                                         position, -1, nullptr, allocator, 16384);
         auto & g = *seg.g;
         const bool reusable = padded >= 0;

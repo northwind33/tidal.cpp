@@ -1,9 +1,7 @@
 // Fixed-logit probe for the independent NumPy sampler oracle.
 #include "sampling.hpp"
+#include "device.hpp"
 #include "ggml-cpu.h"
-#ifdef TIDAL_CUDA
-#include "ggml-cuda.h"
-#endif
 #include "sampling_options.hpp"
 #include <fstream>
 #include <iomanip>
@@ -25,9 +23,7 @@ int main(int argc, char ** argv) {
         in.seekg(0); in.read(reinterpret_cast<char *>(logits.data()), logits.size() * sizeof(float));
         tidal::Backend backend(nullptr, ggml_backend_free);
         if (args.get("--backend", "cpu") == "cpu") backend.reset(ggml_backend_cpu_init());
-#ifdef TIDAL_CUDA
-        else backend.reset(ggml_backend_cuda_init(0));
-#endif
+        else backend = tidal::init_backend(args.get("--backend"), 0, 1);
         if (!backend) throw std::runtime_error("Backend unavailable");
         tidal::Context ctx(ggml_init({65536, nullptr, true}), ggml_free);
         if (!ctx) throw std::runtime_error("Context allocation failed");

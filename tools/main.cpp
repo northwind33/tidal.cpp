@@ -20,7 +20,7 @@ int main(int argc, char ** argv) {
     try {
         Args args(argc, argv, prefill_options(sampling_options({"--help", "--model", "--backend", "--device", "--threads", "--tokens", "--steps", "--json", "--repeat", "--context", "--stop-at-eos", "--draft-tokens", "--mtp"})));
         if (!args.get("--help").empty()) {
-            std::cout << "tidal-cli --model tiny.gguf [--backend cuda|cpu] [--device 0] [--threads 4] "
+            std::cout << "tidal-cli --model tiny.gguf [--backend cuda|vulkan|cpu] [--device 0] [--threads 4] "
                          "[--tokens 1,2,3] [--steps 8] [--json trace.json] [--repeat 1] [--context N] [--stop-at-eos 0|1]\n"
                          "  [--draft-tokens 0] [--mtp mtp|SIDECAR.gguf]\n"
                          "--draft-tokens N generates speculatively: MTP drafts (--mtp) are verified in one\n"
@@ -107,7 +107,7 @@ int main(int argc, char ** argv) {
         const bool full = engine.config().architecture == tidal::Architecture::Qwen35;
         std::cout << "backend=" << engine.backend_name() << (full ? "; full_attention=" : "; sparse_attention=")
                   << decode_attention_backend(options) << "; KV=" << kv_type_name(options)
-                  << "; prefill_attention=" << (options.backend == "cuda" ? "CUDA" : "CPU") << "; tokens=" << trace.size() << "; repeats=" << repeat << '\n';
+                  << "; prefill_attention=" << backend_label(options) << "; tokens=" << trace.size() << "; repeats=" << repeat << '\n';
         std::cout << "sampler=" << engine.sampling_backend_name() << "; sampling_ms=" << s.sampling_ms << '\n';
         std::cout << "generated="; array(std::cout, generated); std::cout << '\n';
         std::cout << "wall_seconds=" << seconds << "; graph_ms=" << s.graph_ms << "; cpu_attention_ms=" << s.attention_ms

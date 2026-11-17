@@ -47,28 +47,32 @@ inline void prefill_help(std::ostream & out) {
            "  [--prefill-chunk auto|N] [--prefill-tile auto|N]\n"
            "  [--prefill-memory-mib 0] [--prefill-reserve-mib auto|MiB] [--prompt-cache-checkpoints 4]\n"
            "  [--hybrid-batch-tokens 96]\n"
-           "CUDA prefill processes all prompt tokens in each layer before advancing.\n"
+           "GPU prefill (CUDA, Vulkan) processes all prompt tokens in each layer before advancing.\n"
            "Chunks bound intermediate tensors; tiles bound attention queries (1-4096).\n"
            "Auto sizes shrink on pre-compute allocation failure; explicit sizes fail.\n"
            "Memory 0 uses live free VRAM; automatic reserve leaves kernel headroom.\n"
            "KV defaults to CPU BF16; --cpu-kv-precision fp16 stores CPU KV as FP16 and fails\n"
-           "on |K| or |V| > 65504. GPU KV requires CUDA, stays on GPU during decode,\n"
+           "on |K| or |V| > 65504. GPU KV requires a GPU backend, stays on GPU during decode,\n"
            "and uses --prefill-precision for persistent KV as well. Set --context to fit VRAM.\n"
            "Prompt-cache checkpoints bound the host snapshots Engine::prefill_cached keeps\n"
            "for rolling back to an earlier prompt end (recurrent state cannot be truncated).\n"
-           "With CPU KV on CUDA, prefills of at most --hybrid-batch-tokens tokens batch the GPU\n"
+           "With CPU KV on a GPU backend, prefills of at most --hybrid-batch-tokens tokens batch the GPU\n"
            "sublayers and attend on the CPU KV, without layer-major prefill (0 disables).\n";
 }
 inline const char * kv_type_name(const tidal::Options & o) {
     if (o.kv_placement == tidal::KVPlacement::CPU) return o.cpu_kv_precision == tidal::CpuKVPrecision::FP16 ? "F16" : "BF16";
     return o.prefill_precision == tidal::PrefillPrecision::BF16 ? "BF16" : "F16";
 }
+// Device of the model graphs selected by --backend.
+inline const char * backend_label(const tidal::Options & o) {
+    return o.backend == "cuda" ? "CUDA" : o.backend == "vulkan" ? "Vulkan" : "CPU";
+}
 inline const char * decode_attention_backend(const tidal::Options & o) {
-    return o.kv_placement == tidal::KVPlacement::GPU ? "CUDA" : "CPU";
+    return o.kv_placement == tidal::KVPlacement::GPU ? backend_label(o) : "CPU";
 }
 // Execution of a prefill of `tokens` tokens from an empty sequence.
 inline const char * prefill_execution(const tidal::Options & o, size_t tokens) {
-    if (o.backend != "cuda") return "sequential_reference";
+    if (o.backend == "cpu") return "sequential_reference";
     if (o.kv_placement == tidal::KVPlacement::CPU && tokens <= size_t(o.hybrid_batch_tokens)) return "hybrid_batch";
     return "layer_major";
 }
@@ -77,7 +81,7 @@ inline void prefill_json(std::ostream & out, const tidal::Options & o, size_t to
         << "\",\"kv_placement\":\"" << (o.kv_placement == tidal::KVPlacement::GPU ? "gpu" : "cpu")
         << "\",\"kv_type\":\"" << kv_type_name(o)
         << "\",\"decode_attention_backend\":\"" << decode_attention_backend(o)
-        << "\",\"attention_backend\":\"" << (o.backend == "cuda" ? "CUDA" : "CPU")
+        << "\",\"attention_backend\":\"" << backend_label(o)
         << "\",\"precision\":\"" << (o.prefill_precision == tidal::PrefillPrecision::FP16 ? "fp16" : "bf16")
         << "\",\"chunk_tokens\":" << o.prefill_chunk_tokens
         << ",\"chunk_mode\":\"" << (o.prefill_chunk_tokens ? "explicit" : "auto") << '"'
