@@ -499,6 +499,37 @@ struct Engine::Impl {
         };
         copy(k, s.device_keys); copy(v, s.device_values);
     }
+    // Whether the backend has the fused TOP_K_MASK operator (probed once).
+    int top_k_mask_probe = -1;
+    bool native_top_k_mask() {
+        if (top_k_mask_probe < 0) {
+            auto probe = context(64 * 1024);
+            auto * ctx = probe.get();
+            auto * op = ggml_top_k_mask(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 2 * c.block_size, 1),
+                ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 1, 1), ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1, 1),
+                ggml_new_tensor_2d(ctx, GGML_TYPE_I32, c.block_size, 1), ggml_new_tensor_2d(ctx, GGML_TYPE_I32, c.block_size, 1));
+            top_k_mask_probe = ggml_backend_supports_op(backend.get(), op) ? 1 : 0;
+        }
+        return top_k_mask_probe == 1;
+    }
+    // The sparse QSA mask for backends without TOP_K_MASK (Vulkan), composed on
+    // the device. `mask` is the causal mask [n_kv, rows] and `top` [k, rows] the
+    // picked blocks of each row. `open` [blocks, rows] is 0 for the blocks a row
+    // cannot pick (they hold its incomplete tail or lie beyond it) and -inf for
+    // its complete blocks; null when every block is complete for every row.
+    // Cells of unpicked complete blocks become -inf, all others keep `mask`.
+    ggml_tensor * composed_top_k_mask(Graph & g, ggml_tensor * mask, ggml_tensor * top, ggml_tensor * open, int blocks) {
+        const int64_t rows = mask->ne[1], k = top->ne[0], cells = int64_t(blocks) * c.block_size;
+        auto * kept = open ? ggml_reshape_3d(g.c(), open, 1, blocks, rows)
+            : ggml_fill(g.c(), ggml_new_tensor_3d(g.c(), GGML_TYPE_F32, 1, blocks, rows), -INFINITY);
+        // In-place row writes: picks of a row are distinct blocks.
+        kept = ggml_set_rows(g.c(), kept, ggml_fill(g.c(), ggml_new_tensor_3d(g.c(), GGML_TYPE_F32, 1, k, rows), 0),
+                             ggml_reshape_2d(g.c(), top, k, rows));
+        auto * sparse = ggml_reshape_2d(g.c(), ggml_repeat_4d(g.c(), kept, c.block_size, blocks, rows, 1), cells, rows);
+        if (mask->ne[0] > cells)
+            sparse = ggml_concat(g.c(), sparse, ggml_fill(g.c(), ggml_new_tensor_2d(g.c(), GGML_TYPE_F32, mask->ne[0] - cells, rows), 0), 0);
+        return ggml_add(g.c(), mask, sparse);
+    }
     ggml_tensor * flash_attention(Graph & g, ggml_tensor * q, ggml_tensor * keys, ggml_tensor * values,
                                   ggml_tensor * mask, int count, int visible) {
         // FlashAttention reads a permuted Q directly; padding is needed only
@@ -534,7 +565,10 @@ struct Engine::Impl {
         append_device_kv(g, s, k, v, position, 1);
         auto * mask = g.mask_input && g.kv_padded == padded ? ggml_reshape_2d(g.c(), g.mask_input, padded, 1)
             : ggml_diag_mask_inf(g.c(), ggml_fill(g.c(), ggml_new_tensor_2d(g.c(), GGML_TYPE_F32, padded, 1), 0), position);
-        if (top) {
+        if (top && !native_top_k_mask()) {
+            // Every scored block is complete, so each pick is live.
+            mask = composed_top_k_mask(g, mask, top, nullptr, visible/c.block_size);
+        } else if (top) {
             const int blocks = visible/c.block_size;
             std::vector<int32_t> extra(c.block_size, -1);
             for (int i=blocks*c.block_size; i<visible; ++i) extra[i-blocks*c.block_size] = i;
@@ -1432,21 +1466,28 @@ struct Engine::Impl {
                     scores = ggml_reshape_2d(g.c(), ggml_sum_rows(g.c(), ggml_cont(g.c(), ggml_permute(g.c(), scores, 1, 0, 2, 3))), blocks, queries_count);
                     scores = ggml_scale(g.c(), scores, 1.0f/std::sqrt(float(c.index_dim)));
                     std::vector<float> completed(queries_count);
-                    std::vector<int32_t> extra(size_t(queries_count)*c.block_size, -1), mapping(size_t(blocks)*c.block_size);
-                    std::iota(mapping.begin(), mapping.end(), 0);
-                    for (int i=0; i<queries_count; ++i) {
-                        const int visible = position+first+offset+i+1, full = visible/c.block_size;
-                        completed[i] = float(full);
-                        for (int j=full*c.block_size; j<visible; ++j) extra[size_t(i)*c.block_size+j-full*c.block_size] = j;
-                    }
+                    for (int i=0; i<queries_count; ++i) completed[i] = float((position+first+offset+i+1)/c.block_size);
                     auto * eligible = ggml_sub(g.c(), ggml_repeat(g.c(), ggml_reshape_2d(g.c(), g.floats(completed), 1, queries_count), scores),
                         ggml_arange(g.c(), 0, float(blocks), 1));
                     scores = ggml_add(g.c(), scores, ggml_log(g.c(), ggml_step(g.c(), eligible)));
                     top = ggml_cont(g.c(), ggml_top_k(g.c(), scores, std::min(c.top_blocks, blocks)));
                     ggml_set_name(top, (p+"index.batch_top_k").c_str());
-                    mask = ggml_top_k_mask(g.c(), mask, top, scores,
-                        ggml_reshape_2d(g.c(), g.integers(mapping), c.block_size, blocks),
-                        ggml_reshape_2d(g.c(), g.integers(extra), c.block_size, queries_count));
+                    if (native_top_k_mask()) {
+                        std::vector<int32_t> extra(size_t(queries_count)*c.block_size, -1), mapping(size_t(blocks)*c.block_size);
+                        std::iota(mapping.begin(), mapping.end(), 0);
+                        for (int i=0; i<queries_count; ++i) {
+                            const int visible = position+first+offset+i+1, full = visible/c.block_size;
+                            for (int j=full*c.block_size; j<visible; ++j) extra[size_t(i)*c.block_size+j-full*c.block_size] = j;
+                        }
+                        mask = ggml_top_k_mask(g.c(), mask, top, scores,
+                            ggml_reshape_2d(g.c(), g.integers(mapping), c.block_size, blocks),
+                            ggml_reshape_2d(g.c(), g.integers(extra), c.block_size, queries_count));
+                    } else {
+                        // eligible is completed - block: 0.5 - eligible is positive
+                        // exactly for the blocks a row cannot pick.
+                        auto * open = ggml_log(g.c(), ggml_step(g.c(), ggml_scale_bias(g.c(), eligible, -1.0f, 0.5f)));
+                        mask = composed_top_k_mask(g, mask, top, open, blocks);
+                    }
                     if (capture) g.add(top);
                 }
                 auto * cropped = flash_attention(g, q, compute_keys, compute_values, mask, queries_count, visible_end);
