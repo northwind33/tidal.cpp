@@ -1,4 +1,5 @@
 #include "tidal/tidal.hpp"
+#include "backend.hpp"
 #include <algorithm>
 #include <cmath>
 #include <iostream>
@@ -21,16 +22,16 @@ void close(const tidal::Step & a, const tidal::Step & b, double tolerance) {
 }
 }
 
-// Usage: tidal-speculative-test MODEL [MTP_SIDECAR|-]
+// Usage: tidal-speculative-test MODEL [mtp|MTP_SIDECAR|-] [cuda|vulkan]
 // Verification with external drafts must emit exactly decode + sample's
 // greedy tokens and leave the state of the accepted length, for any mix of
 // right and wrong drafts. With MTP, drafts come from the model's MTP block.
 int main(int argc, char ** argv) {
     try {
-        if (argc < 2) throw std::runtime_error("Usage: tidal-speculative-test MODEL [mtp|SIDECAR]");
-        tidal::Options options{"cuda", 0, 2};
+        if (argc < 2 || argc > 4) throw std::runtime_error("Usage: tidal-speculative-test MODEL [mtp|SIDECAR|-] [cuda|vulkan]");
+        tidal::Options options = test_options(argc > 3 ? argv[3] : "cuda");
         options.max_draft_tokens = 3;
-        const bool mtp = argc > 2;
+        const bool mtp = argc > 2 && std::string(argv[2]) != "-";
         if (mtp) { options.mtp = true; if (std::string(argv[2]) != "mtp") options.mtp_model = argv[2]; }
         tidal::Options plain = options; plain.max_draft_tokens = 0; plain.mtp = false; plain.mtp_model.clear();
         tidal::Engine reference(argv[1], plain), engine(argv[1], options);
@@ -77,7 +78,7 @@ int main(int argc, char ** argv) {
         tidal::Engine replay(argv[1], plain);
         replay.prefill(prompt, false);
         for (size_t i = 0; i + 1 < emitted; ++i) replay.decode(expected[i], false);
-        close(replay.decode(token), engine.decode(token), .004);
+        close(replay.decode(token), engine.decode(token), batch_tolerance(options.backend));
         if (mtp) {
             // MTP rows written by layer-major prefill, hybrid prefill, decode and
             // verification must agree: the same sequence drafts the same tokens.

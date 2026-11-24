@@ -29,7 +29,7 @@ process exits with status 1.
 
 ```text
 tidal-server --model MODEL.gguf [--host 127.0.0.1] [--port 8080] [--alias NAME] [--api-key KEY]
-  [--backend cuda|cpu] [--device 0] [--threads 4] [--context N]
+  [--backend cuda|vulkan|cpu] [--device 0] [--threads 4] [--context N]
   [--draft-tokens 0] [--mtp mtp|SIDECAR.gguf] [--thinking auto|on|off]
   [--chat-template auto|chatml|qwen35|qwen38] [--n-predict -1] [--webui 1]
   [--sampler device|cpu] [--temp T] [--top-k K] [--top-p P] [--min-p P] [--repeat-penalty R]

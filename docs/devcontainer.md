@@ -119,6 +119,32 @@ uses `--gpus=all`; for a server with several GPUs, change that argument to
 `--gpus=device=0` (or the desired device UUID) and rebuild the container. It does
 not run privileged, mount the Docker socket, or install a host GPU driver.
 
+## Vulkan in the container
+
+The image also contains the Vulkan build tools (`libvulkan-dev`, `glslc`,
+`spirv-headers`) and `vulkaninfo`, so the `dev-vulkan` and `dev-cuda-vulkan`
+presets build here; see [Vulkan](vulkan.md). The NVIDIA Vulkan driver is not part
+of the image: the Vulkan loader finds it through the ICD manifest that NVIDIA
+Container Toolkit mounts under `/etc/vulkan/icd.d`.
+
+With the container's `compute,utility` driver capabilities, that manifest names
+the GLX driver library, which may fail to load without an X server (`vulkaninfo`
+then reports `Found no drivers!`). The EGL library of the same driver works
+headless. Point the loader at it with a manifest in the ignored build directory:
+
+```sh
+mkdir -p build/vulkan-icd
+sed 's/"library_path"[[:space:]]*:[[:space:]]*"[^"]*"/"library_path": "libEGL_nvidia.so.0"/' \
+  /etc/vulkan/icd.d/nvidia_icd.json > build/vulkan-icd/nvidia_egl_icd.json
+export VK_DRIVER_FILES=$PWD/build/vulkan-icd/nvidia_egl_icd.json
+vulkaninfo --summary
+```
+
+Keep `VK_DRIVER_FILES` exported for `ctest` and the Python suites. NVIDIA documents
+the `graphics` driver capability as the requirement for Vulkan in containers;
+adding it to `NVIDIA_DRIVER_CAPABILITIES` in `devcontainer.json` is the alternative
+to this manifest, but it has not been tried with this image.
+
 ## Benchmark and profile
 
 For repeated throughput measurements, JSON regression comparisons, per-node and

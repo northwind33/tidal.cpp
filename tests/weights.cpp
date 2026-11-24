@@ -1,8 +1,6 @@
 #include "internal.hpp"
+#include "device.hpp"
 #include "ggml-cpu.h"
-#ifdef TIDAL_CUDA
-#include "ggml-cuda.h"
-#endif
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -11,17 +9,8 @@
 
 int main(int argc, char ** argv) {
     try {
-        if (argc != 3) throw std::runtime_error("Usage: tidal-weights-test model.gguf cpu|cuda");
-        tidal::Backend backend(nullptr, ggml_backend_free);
-        if (std::string(argv[2]) == "cpu") {
-            backend.reset(ggml_backend_cpu_init());
-            ggml_backend_cpu_set_n_threads(backend.get(), 2);
-        } else {
-#ifdef TIDAL_CUDA
-            backend.reset(ggml_backend_cuda_init(0));
-#endif
-        }
-        if (!backend) throw std::runtime_error("Requested backend unavailable");
+        if (argc != 3) throw std::runtime_error("Usage: tidal-weights-test model.gguf cpu|cuda|vulkan");
+        auto backend = tidal::init_backend(argv[2], 0, 2);
         tidal::Model model(argv[1], backend.get());
         ggml_context * raw = nullptr;
         tidal::Gguf file(gguf_init_from_file(argv[1], {true, &raw}), gguf_free);

@@ -1,20 +1,44 @@
 #include "tidal/tidal.hpp"
+#include "backend.hpp"
 #include <algorithm>
 #include <cmath>
 #include <iostream>
 #include <stdexcept>
 
 namespace {
+float tolerance = .004f; // batch_tolerance() of the backend under test
+// Vulkan scores QSA blocks of batched positions with FP16 operands, so a
+// near-tie at the top-k boundary may rank differently than in a single-token
+// pass. Such a position must keep the per-layer budget and causality; it is
+// counted instead of compared, and must stay rare.
+bool allow_drift = false;
+int compared = 0, drifted = 0;
 void require(bool value, const char * error) { if (!value) throw std::runtime_error(error); }
+bool boundary_drift(const tidal::Step & expected, const tidal::Step & actual) {
+    if (!allow_drift || expected.selections.size()!=actual.selections.size()) return false;
+    bool differs=false;
+    for (size_t i=0;i<expected.selections.size();++i) {
+        const auto & a=expected.selections[i].tokens, & b=actual.selections[i].tokens;
+        if (expected.selections[i].layer!=actual.selections[i].layer || a.size()!=b.size()) return false;
+        for (int32_t token:b) require(token>=0 && token<=actual.position, "GPU QSA selected a future token");
+        differs |= a!=b;
+    }
+    return differs;
+}
 void close(const tidal::Step & expected, const tidal::Step & actual) {
     require(expected.position==actual.position && expected.logits.size()==actual.logits.size(), "GPU KV positions/logit count differ");
+    ++compared;
+    if (boundary_drift(expected, actual)) { ++drifted; return; }
     double error=0, norm=0;
     for (size_t i=0;i<expected.logits.size();++i) {
         require(std::isfinite(actual.logits[i]) && std::isfinite(expected.logits[i]), "Non-finite GPU KV logits");
         error+=std::pow(double(expected.logits[i])-actual.logits[i],2);
         norm+=double(expected.logits[i])*expected.logits[i];
     }
-    require(std::sqrt(error/std::max(norm,1e-20))<.004, "GPU KV prefill/decode/extension relative error");
+    const double relative=std::sqrt(error/std::max(norm,1e-20));
+    if (relative>=tolerance)
+        throw std::runtime_error("GPU KV prefill/decode/extension relative error " + std::to_string(relative) +
+                                 " at position " + std::to_string(expected.position));
     require(expected.selections.size()==actual.selections.size(), "GPU KV selection count differs");
     for (size_t i=0;i<expected.selections.size();++i)
         require(expected.selections[i].layer==actual.selections[i].layer && expected.selections[i].tokens==actual.selections[i].tokens,
@@ -24,8 +48,10 @@ void close(const tidal::Step & expected, const tidal::Step & actual) {
 
 int main(int argc, char ** argv) {
     try {
-        if (argc!=3) throw std::runtime_error("Usage: tidal-gpu-kv-test MODEL fp16|bf16");
-        tidal::Options options{"cuda",0,2};
+        if (argc!=3 && argc!=4) throw std::runtime_error("Usage: tidal-gpu-kv-test MODEL fp16|bf16 [cuda|vulkan]");
+        tidal::Options options=test_options(argc==4 ? argv[3] : "cuda");
+        tolerance=batch_tolerance(options.backend);
+        allow_drift=options.backend=="vulkan";
         options.kv_placement=tidal::KVPlacement::GPU;
         options.prefill_precision=std::string(argv[2])=="bf16" ? tidal::PrefillPrecision::BF16 : tidal::PrefillPrecision::FP16;
         options.prefill_chunk_tokens=5;options.prefill_attention_tile=3;
@@ -43,7 +69,7 @@ int main(int argc, char ** argv) {
         bool flash=false;
         for(const auto & e:engine.profile_events()) {
             if(e.category=="node" && e.op=="FLASH_ATTN_EXT") {
-                require(e.backend.rfind("CUDA",0)==0, "GPU KV attention ran on CPU");
+                require(on_backend(e.backend,options.backend), "GPU KV attention ran on CPU");
                 require(e.input_types.size()>=3 && e.input_types[1]==(options.prefill_precision==tidal::PrefillPrecision::FP16 ? "f16" : "bf16"),
                         "GPU KV FlashAttention uses the wrong storage precision");
                 flash=true;
@@ -130,6 +156,8 @@ int main(int argc, char ** argv) {
         try { impossible.decode(1); } catch(const std::runtime_error &) { poisoned=true; }
         require(rejected && poisoned, "GPU KV failure silently fell back or retained valid partial state");
         impossible.reset();engine.reset();close(engine.decode(1),impossible.decode(1));
-        std::cout << "GPU KV precision, prefill/decode/prefix/reset, causal selection, transfers and failure recovery passed\n";
+        require(drifted*100<=compared, "GPU QSA top-k boundary drift exceeds 1% of compared positions");
+        std::cout << "GPU KV precision, prefill/decode/prefix/reset, causal selection, transfers and failure recovery passed"
+                  << " (" << compared << " positions compared, " << drifted << " with top-k boundary drift)\n";
     } catch(const std::exception & e) {std::cerr << e.what() << '\n';return 1;}
 }

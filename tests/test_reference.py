@@ -25,7 +25,13 @@ TOLERANCES = {
     # BF16 cache boundaries add error beyond the single-token F32 path. Native
     # matrix tests retain their tighter, separate arithmetic tolerances.
     "cuda": dict(zip(FORMATS, [8e-4, 1e-3, 8e-4, 2.5e-2, 2.5e-2])),
+    # Vulkan multiplies FP16 operands (BF16 activations for BF16 weights) in
+    # batches wider than eight columns, for every weight type. The oracle models
+    # that rounding; the remainder is its amplification through the layers.
+    "vulkan": dict(zip(FORMATS, [8e-3, 8e-3, 1.2e-2, 2.5e-2, 2.5e-2])),
 }
+# Prefix of the ggml backend name each --backend value reports.
+LABELS = {"cpu": "CPU", "cuda": "CUDA", "vulkan": "Vulkan"}
 
 
 def run(*args, ok=True, input=None):
@@ -80,12 +86,16 @@ def check_matvecs(binary, model, backend):
 
 
 def check_placement(result, config, backend, steps):
-    assert result["backend"].startswith("CUDA" if backend == "cuda" else "CPU")
+    gpu = backend != "cpu"
+    assert result["backend"].startswith(LABELS[backend])
     assert result["sparse_attention_backend"] == "CPU"
     assert result["kv_type"] == "BF16"
     stats = result["statistics"]
     qsa_layers = config["layers"] // 4
-    prefill = stats.get("prefill_tokens", 0) if backend == "cuda" else 0
+    execution = result.get("prefill", {}).get("execution")
+    prompt = stats.get("prefill_tokens", 0) if gpu else 0
+    # Layer-major prefill attends on the device; hybrid batches and decode on the CPU KV.
+    prefill = prompt if execution == "layer_major" else 0
     decode = steps - prefill
     assert stats["sparse_attention_calls"] == decode * qsa_layers
     assert stats["backend_graph_nodes"] > 0
@@ -93,33 +103,61 @@ def check_placement(result, config, backend, steps):
     # Account for every byte, including RoPE positions and token IDs on upload.
     q_width = config["q_heads"] * config["head_dim"]
     kv_width = config["kv_heads"] * config["head_dim"]
-    ids = sum(min(config["top_blocks"], visible // config["block_size"])
-              for visible in range(1, steps + 1))
+    block, top = config["block_size"], config["top_blocks"]
+    ids = sum(min(top, visible // block) for visible in range(1, steps + 1))
     d2h = 4 * (steps * config["vocab"] + qsa_layers * (steps * (q_width + 2 * kv_width) + ids))
-    h2d = 4 * (steps + qsa_layers * (steps * (3 + q_width) + steps // config["block_size"]))
-    if config.get("ple.layers"):
-        h2d += 4 * steps * len(config["ple.layers"]) * (config["ple.ngram_size"] - 1) * config["ple.heads_per_ngram"]
-    d2h += 12 * len(result["generated"]) # GPU sampler token/error/candidate count.
+    h2d = 4 * (steps + qsa_layers * (steps * (3 + q_width) + steps // block))
+    ple_rows = len(config.get("ple.layers", [])) * (config.get("ple.ngram_size", 1) - 1) * config.get("ple.heads_per_ngram", 0)
+    h2d += 4 * steps * ple_rows
+    # GPU sampler token/error/candidate count. The CPU sampler of a backend
+    # without one (Vulkan) draws from the logits this trace already captured.
+    sampler = 12 * len(result["generated"]) if result["sampling_backend"] != "CPU" else 0
+    d2h += sampler
     if prefill:
-        blocks = prefill // config["block_size"]
+        blocks = prefill // block
         tile = result["prefill"]["attention_tile"] or stats['prefill_attention_max_tile']
         assert tile > 0
-        prefill_ids = prefill * min(config["top_blocks"], blocks)
-        decode_ids = sum(min(config["top_blocks"], visible // config["block_size"])
-                         for visible in range(prefill+1,steps+1))
+        prefill_ids = prefill * min(top, blocks)
+        decode_ids = sum(min(top, visible // block) for visible in range(prefill+1,steps+1))
         # Captured prompt logits use a batched diagnostic head plus the same
         # final single-position head as compact inference, and one finite flag.
         d2h = 4*((steps+1)*config["vocab"] + 1 + qsa_layers*(
             decode*(q_width+2*kv_width)+prefill_ids+decode_ids))
-        d2h += 4*prefill*kv_width*qsa_layers + 12*len(result["generated"])
-        mask_inputs = prefill + prefill*config["block_size"] + ((prefill+tile-1)//tile)*blocks*config["block_size"] if blocks else 0
-        h2d = 4*(steps+qsa_layers*(3*steps+steps//config["block_size"]+decode*q_width+mask_inputs))
-        if config.get("ple.layers"):
-            h2d += 4*steps*len(config["ple.layers"])*(config["ple.ngram_size"]-1)*config["ple.heads_per_ngram"]
+        d2h += 4*prefill*kv_width*qsa_layers + sampler
+        mask_inputs = prefill + prefill*block + ((prefill+tile-1)//tile)*blocks*block if blocks else 0
+        h2d = 4*(steps+qsa_layers*(3*steps+steps//block+decode*q_width+mask_inputs))
+        h2d += 4*steps*ple_rows
         assert stats["prefill_layers"] == config["layers"]
         assert stats["prefill_kv_to_host_bytes"] == 4*prefill*kv_width*qsa_layers
-    assert stats["device_to_host_bytes"] == (d2h if backend == "cuda" else 0), stats
-    assert stats["host_to_device_bytes"] == (h2d if backend == "cuda" else 0), stats
+    elif prompt:
+        # Hybrid batch: one Q|K|V download and one attention upload per layer for
+        # the whole prompt, batched block picks, and the captured prompt logits
+        # (every position, then the single-column head of the last one).
+        assert execution == "hybrid_batch" and not stats["prefill_layers"] and not stats["prefill_kv_to_host_bytes"]
+        generated = steps - prompt
+        blocks = prompt // block
+        prompt_ids = prompt * min(top, blocks)
+        decode_ids = sum(min(top, visible // block) for visible in range(prompt + 1, steps + 1))
+        d2h = 4 * ((steps + (prompt > 1)) * config["vocab"] + 1 + qsa_layers * (
+            steps * (q_width + 2 * kv_width) + prompt_ids + decode_ids)) + sampler
+        h2d = prompt * (1 + ple_rows) + qsa_layers * (prompt * (3 + q_width) + blocks + (prompt if blocks else 0))
+        if ple_rows:
+            # PLE decode builds a graph per token: token, n-gram rows, three RoPE
+            # positions, the attention output and a block position when one completes.
+            h2d += generated * (1 + ple_rows) + qsa_layers * (generated * (3 + q_width) + steps // block - blocks)
+        else:
+            # Reused decode segments: a token, three scalars, four block MRoPE
+            # positions and the attention output per layer, a finite flag, and
+            # the block mask when a block completes.
+            capacity = max(1, config["context"] // block)
+            padded = lambda visible: min(capacity, (visible // block + 255) // 256 * 256) if visible // block else 0
+            masks = sum(padded(visible) for visible in range(prompt + 1, steps + 1)
+                        if visible == prompt + 1 or visible % block == 0)
+            h2d += generated + qsa_layers * (generated * (7 + q_width) + masks)
+            d2h += 4 * generated
+        h2d *= 4
+    assert stats["device_to_host_bytes"] == (d2h if gpu else 0), (stats, d2h)
+    assert stats["host_to_device_bytes"] == (h2d if gpu else 0), (stats, h2d)
 
 
 def check_trace(result, reference, tolerance, label, prompt=PROMPT):
@@ -144,8 +182,11 @@ def check_trace(result, reference, tolerance, label, prompt=PROMPT):
         assert step["selections"] == selected, (label, i, step["selections"], selected)
         if len(prompt) - 1 <= i < len(sequence) - 1:
             # Check the oracle's greedy decision, not just logits conditioned
-            # on tokens chosen by the engine under test.
-            assert sequence[i + 1] == int(np.argmax(expected)), (label, i, "greedy token")
+            # on tokens chosen by the engine under test. Only a near-tie whose
+            # margin is within the logit tolerance may resolve either way.
+            chosen, best = expected[sequence[i + 1]], float(np.max(expected))
+            margin = 2 * tolerance * (1 + abs(best))
+            assert sequence[i + 1] == int(np.argmax(expected)) or best - chosen <= margin, (label, i, "greedy token")
     return max_error, max_nrmse
 
 
@@ -174,7 +215,7 @@ def check_multi(root, bins, backend):
     result, reference = json.loads(trace.read_text()), Reference(model, backend)
     assert result["generated"] == []
     check_placement(result, reference.c, backend, len(PROMPT))
-    check_trace(result, reference, 8e-4 if backend=="cuda" else 3e-4, "8 layers / hidden 256")
+    check_trace(result, reference, {"cpu": 3e-4, "cuda": 8e-4, "vulkan": 1.2e-2}[backend], "8 layers / hidden 256")
     print("8 layers / hidden 256: two independent QSA caches + reset passed", flush=True)
 
 
@@ -291,6 +332,8 @@ def check_rejections(root, bins, backend):
     run(cli, "--model", model, "--backend", "imaginary", ok=False)
     failure = run(cli, "--model", model, "--backend", "cuda", "--device", 2147483647, ok=False)
     assert "CUDA" in failure.stderr
+    failure = run(cli, "--model", model, "--backend", "vulkan", "--device", 2147483647, ok=False)
+    assert "Vulkan" in failure.stderr
     bad = root / "bad.gguf"
     bad.write_bytes(model.read_bytes()[:128])
     run(cli, "--model", bad, "--backend", backend, ok=False)
@@ -307,7 +350,7 @@ def check_rejections(root, bins, backend):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--bin-dir", type=Path, required=True)
-    parser.add_argument("--backend", choices=["cpu", "cuda"], default="cpu")
+    parser.add_argument("--backend", choices=["cpu", "cuda", "vulkan"], default="cpu")
     parser.add_argument("--formats", nargs="+", choices=FORMATS, default=FORMATS)
     args = parser.parse_args()
     failures = []

@@ -58,8 +58,10 @@ def flags(c):
 def main():
     p = argparse.ArgumentParser()
     p.add_argument('--bin-dir', type=Path, required=True)
-    p.add_argument('--backend', choices=['cpu', 'cuda'], default='cpu')
+    p.add_argument('--backend', choices=['cpu', 'cuda', 'vulkan'], default='cpu')
     args = p.parse_args()
+    # Vulkan has no device sampler: it is rejected, and the CPU sampler is the default.
+    samplers = ['cpu'] if args.backend == 'vulkan' else ['device', 'cpu']
     probe, cli, dummy, bench = [args.bin_dir / name for name in ('tidal-sampling-test','tidal-cli','tidal-dummy','tidal-bench')]
     rng = np.random.default_rng(71)
     # Independent golden RNG values, including unsigned overflow.
@@ -98,7 +100,7 @@ def main():
             values = np.asarray(values, dtype=np.float32)
             path = root / 'logits.bin'; values.tofile(path)
             n = 12 if len(values) < 2000 else 1
-            for sampler in ['device', 'cpu']:
+            for sampler in samplers:
                 result = json.loads(run(probe, '--input', path, '--backend', args.backend, '--sampler', sampler,
                     '--history', ','.join(map(str,history)), '--draws', n, '--feedback', 1, *flags(config)).stdout)
                 assert result[0] == result[1], ('reset', index, sampler)
@@ -120,12 +122,16 @@ def main():
             run(probe, '--input', path, '--backend', args.backend, *flags(bad), ok=False)
         for bad in [np.nan, np.inf, -np.inf]:
             np.array([0., bad], np.float32).tofile(path)
-            for sampler in ['cpu','device']:
+            for sampler in samplers:
                 run(probe, '--input', path, '--backend', args.backend, '--sampler', sampler, ok=False)
         np.array([np.finfo(np.float32).max, 0], np.float32).tofile(path)
-        for sampler in ['cpu','device']:
+        for sampler in samplers:
             run(probe, '--input', path, '--backend', args.backend, '--sampler', sampler,
                 '--history', '0', '--repeat-penalty', .01, ok=False)
+        if args.backend == 'vulkan':
+            np.array([0., 1.], np.float32).tofile(path)
+            failure = run(probe, '--input', path, '--backend', args.backend, '--sampler', 'device', ok=False)
+            assert 'select the CPU sampler explicitly' in failure.stderr, failure.stderr
         # Same neural backend, independently recomputed sampler decisions. JSON
         # capture and generation-only mode must preserve RNG and penalty history.
         model = root / 'model.gguf'; run(dummy, '--output', model, '--context', 32)
@@ -133,7 +139,7 @@ def main():
         config = dict(temp=.8, top_k=31, top_p=.92, min_p=.01, repeat_penalty=1.2,
                       frequency_penalty=.1, presence_penalty=.3, penalty_last_n=6, seed=71)
         outputs = []
-        for sampler in ['device','cpu']:
+        for sampler in samplers:
             for capture in [1,0]:
                 report = root / 'trace.json'
                 run(cli, '--model', model, '--backend', args.backend, '--sampler', sampler,
@@ -150,7 +156,7 @@ def main():
                         history.append(actual)
                 else:
                     assert all(not s['logits'] for s in data['trace'])
-                if args.backend == 'cuda':
+                if args.backend != 'cpu':
                     s = data['statistics']
                     expected = 9*12 if sampler == 'device' else 0 if capture else 9*256*4
                     assert s['sampling_device_to_host_bytes'] == expected, s

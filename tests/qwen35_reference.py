@@ -65,6 +65,18 @@ class Qwen35Reference:
 
     def mm(self, name, x):
         kind = self.tensors[name]["type"]
+        if self.backend == "vulkan":
+            # See reference.vulkan_matmul: FP16 (BF16 for BF16 weights) operands
+            # beyond eight columns, stored weights and F32 activations below.
+            columns = self.prefill_columns
+            if name in ("output.weight", "token_embd.weight"):
+                columns = getattr(self, "prefill_head_columns", columns)
+            weight = self.weight(name)
+            x = np.asarray(x, dtype=np.float32)
+            if columns > 8:
+                if kind == 30: x = bf16(x)
+                else: weight, x = (v.astype(np.float16).astype(np.float32) for v in (weight, x))
+            return weight @ x
         if kind == 30 and self.backend == "cpu": x = bf16(x)
         if kind == 1 and self.backend == "cpu": x = x.astype(np.float16).astype(np.float32)
         if kind == 8:
@@ -142,7 +154,7 @@ class Qwen35Reference:
         state["values"].append(self.kv_round(self.mm(p+"attn_v.weight", x).reshape(hk, d)))
         keys = np.repeat(np.stack(state["keys"]), h//hk, axis=1)
         values = np.repeat(np.stack(state["values"]), h//hk, axis=1)
-        if self.backend == "cuda" and self.prefill_columns > 8 and not self.gpu_attention and \
+        if self.backend != "cpu" and self.prefill_columns > 8 and not self.gpu_attention and \
                 not getattr(self, "cpu_batch_attention", False):
             q = q.astype(np.float16).astype(np.float32)
             keys = keys.astype(np.float16).astype(np.float32)

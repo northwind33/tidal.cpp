@@ -18,7 +18,7 @@ def digest(path):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--bin-dir", type=Path, required=True)
-    parser.add_argument("--backend", choices=["cpu", "cuda"], default="cpu")
+    parser.add_argument("--backend", choices=["cpu", "cuda", "vulkan"], default="cpu")
     args = parser.parse_args()
     b = args.bin_dir
     formats = [line.split()[0] for line in run(b / "tidal-dummy", "--list-types", 1).stdout.splitlines()]

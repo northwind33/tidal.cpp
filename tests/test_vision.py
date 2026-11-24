@@ -133,6 +133,10 @@ def check_decoding(root, bins):
     print(f"decoding: {len(cases)} PNG/BMP/PPM cases exact, {len(variants)} JPEG variants consistent", flush=True)
 
 
+# ggml device that runs the vision tower when it is placed on the GPU.
+GPU_DEVICES = {"cuda": "CUDA0", "vulkan": "Vulkan0"}
+
+
 def check_tower(root, bins, text, vision, backend, placement):
     image = test_image(150, 110, 2)
     codecs.write_ppm(root / "tower.ppm", image)
@@ -148,7 +152,7 @@ def check_tower(root, bins, text, vision, backend, placement):
     error = np.abs(actual - expected).max() / np.abs(expected).max()
     # FlashAttention runs on FP16 K/V.
     assert error < 4e-3, (backend, placement, error)
-    assert result["vision"]["placement"] == placement and result["vision"]["device"] == ("CPU" if placement == "cpu" else "CUDA0")
+    assert result["vision"]["placement"] == placement and result["vision"]["device"] == ("CPU" if placement == "cpu" else GPU_DEVICES[backend])
     print(f"vision tower {backend}/{placement}: {grid_w}x{grid_h} tokens, max relative error {error:.2e}", flush=True)
 
 
@@ -203,7 +207,9 @@ def check_prompt(root, bins, text, vision, backend, label, *flags, ple=False):
         worst = max(worst, error)
         assert error < tolerance, (label, i, error)
         if i >= prompt_length - 1:
-            assert generated[i - prompt_length + 1] == int(np.argmax(expected)), (label, i, "greedy token")
+            # Only a near-tie within the logit tolerance may resolve either way.
+            chosen, best = expected[generated[i - prompt_length + 1]], float(np.max(expected))
+            assert best - chosen <= 2 * tolerance * float(np.max(np.abs(expected))), (label, i, "greedy token")
     # Text after the images continues from each image's start + max(rows, columns), not from its index.
     assert reference.rope_table[-1][0] < len(reference.rope_table) - 1
     print(f"prompt {label}: {prompt_length} tokens + {STEPS} steps, max relative logit error {worst:.2e}", flush=True)
@@ -298,7 +304,7 @@ def check_server(root, bins, text, vision, backend):
         components = {t["component"] for t in placement["tensors"]}
         assert components == {"text", "vision"}, components
         vision_units = {t["compute"] for t in placement["tensors"] if t["component"] == "vision" and t["name"] != "v.position_embd.weight"}
-        assert vision_units == {"CPU" if backend == "cpu" else "CUDA0"}, vision_units
+        assert vision_units == {"CPU" if backend == "cpu" else GPU_DEVICES[backend]}, vision_units
         kv = [t for t in placement["tensors"] if t["role"] == "kv_cache"]
         assert kv and all(t["memory"] == "CPU" and t["compute"] == "CPU" for t in kv), kv
         summary = server.get("/placement?tensors=0&component=vision")
@@ -344,7 +350,7 @@ def check_store(root, bins, text, vision, backend):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--bin-dir", type=Path, required=True)
-    parser.add_argument("--backend", choices=["cpu", "cuda"], default="cpu")
+    parser.add_argument("--backend", choices=["cpu", "cuda", "vulkan"], default="cpu")
     args = parser.parse_args()
     bins, backend = args.bin_dir, args.backend
     failures = []
@@ -356,7 +362,7 @@ def main():
         run(bins / "tidal-dummy", "--vision", 1, "--output", vision, "--vision-hidden", 128, "--vision-heads", 2)
         cases = [("decoding", lambda: check_decoding(root, bins)),
                  ("tower-cpu", lambda: check_tower(root, bins, text, vision, backend, "cpu"))]
-        if backend == "cuda":
+        if backend != "cpu":
             cases += [("tower-gpu", lambda: check_tower(root, bins, text, vision, backend, "gpu"))]
             cases += [("prompt-hybrid", lambda: check_prompt(root, bins, text, vision, backend, "hybrid")),
                       ("prompt-layer-major", lambda: check_prompt(root, bins, text, vision, backend, "layer-major", "--hybrid-batch-tokens", 0)),

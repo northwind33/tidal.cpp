@@ -1,9 +1,7 @@
 #include "vision.hpp"
 #include "profiler.hpp"
 #include "ggml-cpu.h"
-#ifdef TIDAL_CUDA
-#include "ggml-cuda.h"
-#endif
+#include "device.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -212,20 +210,17 @@ VisionEncoder::VisionEncoder(const std::string & path, const Options & options, 
 
     // Placement.
     auto placement = options.vision_placement;
-    if (placement == VisionPlacement::Auto) placement = options.backend == "cuda" ? VisionPlacement::GPU : VisionPlacement::CPU;
+    if (placement == VisionPlacement::Auto) placement = gpu_backend(options.backend) ? VisionPlacement::GPU : VisionPlacement::CPU;
     if (placement != VisionPlacement::GPU && placement != VisionPlacement::CPU) throw std::invalid_argument("Invalid vision placement");
     cpu_ = placement == VisionPlacement::CPU;
     if (cpu_) {
         backend_.reset(ggml_backend_cpu_init());
         if (backend_) ggml_backend_cpu_set_n_threads(backend_.get(), options.threads);
     } else {
-#ifdef TIDAL_CUDA
-        if (options.device < 0 || options.device >= ggml_backend_cuda_get_device_count())
-            throw std::runtime_error("Requested CUDA device is unavailable for the vision tower; no CPU fallback");
-        backend_.reset(ggml_backend_cuda_init(options.device));
-#else
-        throw std::runtime_error("GPU vision placement requires a CUDA build; use --vision-placement cpu");
-#endif
+        // The text model's GPU backend; beside a CPU text model, the build's default one.
+        const auto name = gpu_backend(options.backend) ? options.backend : default_gpu_backend();
+        if (name.empty()) throw std::runtime_error("GPU vision placement requires a CUDA or Vulkan build; use --vision-placement cpu");
+        backend_ = init_backend(name, options.device, options.threads);
     }
     if (!backend_) throw std::runtime_error("Cannot initialize the vision backend");
 

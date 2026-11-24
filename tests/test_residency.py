@@ -10,7 +10,7 @@ from test_qwen35 import fixture, write_gguf
 def main():
     p = argparse.ArgumentParser()
     p.add_argument('--bin-dir', required=True, type=Path)
-    p.add_argument('--backend', choices=['cpu','cuda'], default='cpu')
+    p.add_argument('--backend', choices=['cpu','cuda','vulkan'], default='cpu')
     a = p.parse_args()
     with tempfile.TemporaryDirectory(prefix='tidal-residency-') as directory:
         root = Path(directory)

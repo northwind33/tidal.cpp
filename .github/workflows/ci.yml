@@ -37,6 +37,17 @@ jobs:
       - run: cmake --build build -j 2
       - run: ctest --test-dir build --output-on-failure
 
+  vulkan-compile:
+    # Compile and link the Vulkan path, including its shaders. Hosted runners
+    # have no GPU: the Vulkan runtime tests (label "vulkan") are excluded.
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libvulkan-dev glslc spirv-headers python3-numpy
+      - run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DTIDAL_VULKAN=ON -DGGML_NATIVE=OFF
+      - run: cmake --build build -j 2
+      - run: ctest --test-dir build --output-on-failure -LE vulkan
+
   devcontainer-image:
     runs-on: ubuntu-24.04
     steps:

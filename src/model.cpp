@@ -1,8 +1,6 @@
 #include "internal.hpp"
+#include "device.hpp"
 #include "ggml-cpu.h"
-#ifdef TIDAL_CUDA
-#include "ggml-cuda.h"
-#endif
 #include <mutex>
 
 #include <algorithm>
@@ -235,20 +233,12 @@ struct Model::Backing {
             inputs.emplace_back(path, std::ios::binary);
             if (!inputs.back()) throw std::runtime_error("Cannot retain model backing file: " + path);
         }
-        auto host_type = ggml_backend_cpu_buffer_type();
-#ifdef TIDAL_CUDA
-        if (ggml_backend_is_cuda(backend)) {
-            const int count = ggml_backend_cuda_get_device_count();
-            int index = -1;
-            for (int i = 0; i < count; ++i)
-                if (ggml_backend_get_device(backend) == ggml_backend_buft_get_device(ggml_backend_cuda_buffer_type(i))) index = i;
-            if (index < 0) throw std::runtime_error("Cannot identify model CUDA device");
-            transfer.reset(ggml_backend_cuda_init(index));
-            host_type = ggml_backend_cuda_host_buffer_type();
-        } else
-#endif
-            transfer.reset(ggml_backend_cpu_init());
+        // GPU backends upload on a second instance of the model's device, from
+        // pinned host memory; the CPU backend copies through pageable memory.
+        const auto host_type = host_buffer_type(backend);
+        transfer = init_transfer_backend(backend);
         if (!transfer) throw std::runtime_error("Cannot create weight transfer stream");
+        if (!host_type) throw std::runtime_error("The model's device has no pinned host memory type");
         staging.reset(ggml_backend_buft_alloc_buffer(host_type, staging_bytes));
         if (!staging || ggml_backend_buffer_get_type(staging.get()) != host_type)
             throw std::runtime_error("Cannot allocate pinned weight transfer staging memory");

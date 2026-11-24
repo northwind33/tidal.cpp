@@ -19,8 +19,13 @@ def run(*args, code=0):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--bin-dir", type=Path, required=True)
-    parser.add_argument("--backend", choices=["cpu", "cuda"], default="cpu")
+    parser.add_argument("--backend", choices=["cpu", "cuda", "vulkan"], default="cpu")
     args = parser.parse_args()
+    gpu = args.backend != "cpu"
+    # GPU prompts of this size would run as hybrid batches; these checks account
+    # for layer-major prefill (GPU attention, then CPU attention for decode).
+    layer_major = ["--hybrid-batch-tokens", 0] if gpu else []
+    label = {"cpu": "CPU", "cuda": "CUDA", "vulkan": "Vulkan"}[args.backend]
     bench, dummy = args.bin_dir / "tidal-bench", args.bin_dir / "tidal-dummy"
     compare = Path(__file__).resolve().parents[1] / "tools" / "compare_bench.py"
     with tempfile.TemporaryDirectory(prefix="tidal-bench-tests-") as directory:
@@ -28,9 +33,9 @@ def main():
         model = root / 'model-"quoted.gguf'
         run(dummy, "--output", model, "--context", 32)
         base = [bench, "--model", model, "--backend", args.backend, "--prompt", 8, "--steps", 4,
-                "--warmup", 1, "--repetitions", 2, "--threads", 2, "--logits", 1]
+                "--warmup", 1, "--repetitions", 2, "--threads", 2, "--logits", 1, *layer_major]
         reports = {}
-        cpu_tokens = 4 if args.backend == "cuda" else 12
+        cpu_tokens = 4 if gpu else 12
         for mode in ["off", "phases", "nodes"]:
             path, trace = root / f"{mode}.json", root / f"{mode}-trace.json"
             extra = [] if mode == "off" else ["--trace", trace]
@@ -88,7 +93,7 @@ def main():
                 assert any(e["args"]["op"] == "MUL_MAT" and e["name"] == "output.weight" for e in nodes)
             else:
                 assert not nodes and p["logits_max_abs_vs_baseline"] == 0
-            if args.backend == "cuda":
+            if gpu:
                 for name, field in [("D2H", "d2h_bytes"), ("H2D", "h2d_bytes")]:
                     assert sum(e["args"]["bytes"] for e in events if e["cat"] == "transfer" and e["name"] in (name, name+"_async")) == p["statistics"][field]
             timeline = json.loads(trace.read_text())["traceEvents"]
@@ -116,17 +121,17 @@ def main():
         ple, output = root / "ple.gguf", root / "ple.json"
         run(dummy, "--output", ple, "--ple-layers", "0,2", "--context", 32)
         run(bench, "--model", ple, "--backend", args.backend, "--prompt", 8, "--steps", 4,
-            "--warmup", 0, "--repetitions", 1, "--profile", "nodes", "--logits", 1, "--json", output)
+            "--warmup", 0, "--repetitions", 1, "--profile", "nodes", "--logits", 1, "--json", output, *layer_major)
         report = json.loads(output.read_text())
         assert [l["layer"] for l in report["model"]["config"]["ple"]["layers"]] == [0, 2]
         profile = report["profile"]
         assert profile["qsa_matches_baseline"] and profile["sampled_matches_baseline"]
         assert profile["logits_max_abs_vs_baseline"] < 5e-4 and profile["dropped_events"] == 0
         events = [e for e in profile["events"] if e["args"]["phase"] in ("ple", "prefill.ple")]
-        assert len([e for e in events if e["name"] == "ngram_hash"]) == (10 if args.backend == "cuda" else 24)
+        assert len([e for e in events if e["name"] == "ngram_hash"]) == (10 if gpu else 24)
         for layer in [0, 2]:
             nodes = [e for e in events if e["cat"] == "node" and e["args"]["layer"] == layer]
-            assert all(e["args"]["backend"].startswith("CUDA" if args.backend == "cuda" else "CPU") for e in nodes)
+            assert all(e["args"]["backend"].startswith(label) for e in nodes)
             names = {e["name"] for e in nodes}
             assert {f"blk.{layer}.ple.{n}" for n in ["lookup", "key", "value", "gate", "conv.tap.0", "conv_silu"]} <= names
         # Validate performance regression detection deterministically, independent of wall-clock noise.
@@ -149,7 +154,8 @@ def main():
         run(sys.executable, compare, baseline, changed, code=2)
         # Explicit sampler comparison may relax execution placement only.
         candidate = copy.deepcopy(reports["off"])
-        candidate["workload"]["sampling"]["backend"] = "cpu"
+        sampler = candidate["workload"]["sampling"]["backend"]
+        candidate["workload"]["sampling"]["backend"] = "device" if sampler == "cpu" else "cpu"
         changed.write_text(json.dumps(candidate))
         run(sys.executable, compare, baseline, changed, code=2)
         run(sys.executable, compare, baseline, changed, "--allow-sampler-change")
@@ -178,7 +184,7 @@ def main():
         assert m['workload']['prefill']['chunk_tokens'] == 3
         assert m['workload']['prefill']['attention_tile'] == 2
         assert m['workload']['prefill']['memory_reserve_bytes'] == 0
-        if args.backend == 'cuda':
+        if gpu:
             for item in m['runs']:
                 assert 1 <= item['statistics']['prefill_chunk_max_tokens'] <= 3
                 assert 1 <= item['statistics']['prefill_attention_max_tile'] <= 2

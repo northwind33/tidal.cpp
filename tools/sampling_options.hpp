@@ -11,7 +11,8 @@ inline std::vector<std::string> sampling_options(std::vector<std::string> names)
 }
 inline tidal::SamplingConfig sampling_config(const Args & args) {
     tidal::SamplingConfig c;
-    const auto backend = args.get("--sampler", "device");
+    // Vulkan has no device sampler: its default is the CPU sampler.
+    const auto backend = args.get("--sampler", args.get("--backend") == "vulkan" ? "cpu" : "device");
     if (backend == "cpu") c.backend = tidal::SamplingBackend::CPU;
     else if (backend != "device") throw std::invalid_argument("--sampler must be device or cpu");
     auto real = [&](const char * name, float fallback) {
@@ -41,7 +42,8 @@ inline void sampling_help(std::ostream & out) {
     out << "  [--sampler device|cpu] [--temp 0] [--top-k 0] [--top-p 1] [--min-p 0]\n"
            "  [--repeat-penalty 1] [--frequency-penalty 0] [--presence-penalty 0]\n"
            "  [--penalty-last-n 64] [--seed 0] [--logits 0|1]\n"
-           "Temperature 0 is greedy. Device uses the model backend. CPU is an explicit comparison path.\n";
+           "Temperature 0 is greedy. Device uses the model backend. CPU is an explicit comparison path,\n"
+           "and the default with --backend vulkan, which has no device sampler.\n";
 }
 inline void sampling_json(std::ostream & out, const tidal::SamplingConfig & c) {
     out << "{\"backend\":\"" << (c.backend == tidal::SamplingBackend::CPU ? "cpu" : "device")

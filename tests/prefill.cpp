@@ -1,4 +1,5 @@
 #include "tidal/tidal.hpp"
+#include "backend.hpp"
 #include <algorithm>
 #include <cmath>
 #include <iostream>
@@ -14,8 +15,10 @@ void close(const tidal::Step & a, const tidal::Step & b, float tolerance) {
         require(std::isfinite(a.logits[i]) && std::isfinite(b.logits[i]), "Non-finite prefill logits");
         square += std::pow(double(a.logits[i])-b.logits[i],2); norm += double(a.logits[i])*a.logits[i];
     }
-    if (std::sqrt(square/std::max(norm,1e-20)) > tolerance)
-        throw std::runtime_error("Prefill/chunk/decode relative error exceeds " + std::to_string(tolerance) + " at " + std::to_string(a.position));
+    const double error = std::sqrt(square/std::max(norm,1e-20));
+    if (error > tolerance)
+        throw std::runtime_error("Prefill/chunk/decode relative error " + std::to_string(error) + " exceeds " +
+                                 std::to_string(tolerance) + " at " + std::to_string(a.position));
     require(a.selections.size()==b.selections.size(), "Attention selection layer count differs");
     for (size_t i=0; i<a.selections.size(); ++i)
         require(a.selections[i].layer==b.selections[i].layer && a.selections[i].tokens==b.selections[i].tokens,
@@ -24,14 +27,15 @@ void close(const tidal::Step & a, const tidal::Step & b, float tolerance) {
 }
 int main(int argc, char ** argv) {
     try {
-        if (argc != 3) throw std::runtime_error("Usage: tidal-prefill-test f32-model.gguf cpu|cuda");
-        tidal::Options options{argv[2],0,2}; options.prefill_attention_tile=7; options.profile=tidal::ProfileMode::Nodes;
+        if (argc != 3) throw std::runtime_error("Usage: tidal-prefill-test f32-model.gguf cpu|cuda|vulkan");
+        tidal::Options options=test_options(argv[2]); options.prefill_attention_tile=7; options.profile=tidal::ProfileMode::Nodes;
         options.hybrid_batch_tokens=0; // Layer-major checks; hybrid batches are checked below.
         tidal::Engine engine(argv[1],options);
         const std::vector<int32_t> tokens{1,7,23,9,42,5,6,2,77,13,84,11,90,3,42,28,61,7,0,93,34,22,1,255};
         auto expected=engine.prefill(tokens);
         const auto stats=engine.statistics();
-        const bool gpu=options.backend=="cuda";
+        const bool gpu=options.backend!="cpu";
+        const float tolerance=batch_tolerance(options.backend);
         if (gpu) {
             int attention_layers=0;
             for (int l=0;l<engine.config().layers;++l) attention_layers += !engine.config().is_recurrent(l);
@@ -46,7 +50,7 @@ int main(int argc, char ** argv) {
                     require(e.layer>=current,"Prefill traversed backwards to an earlier layer");current=e.layer;
                 }
                 if (e.category=="node") {
-                    require(e.backend.rfind("CUDA",0)==0,"Prefill node ran outside CUDA");
+                    require(on_backend(e.backend,options.backend),"Prefill node ran outside the GPU backend");
                     flash += e.op=="FLASH_ATTN_EXT";
                     if (e.op=="MUL_MAT" && e.shape.size()>1 && e.shape[1]==int64_t(tokens.size())) batched_mm=true;
                 }
@@ -67,15 +71,15 @@ int main(int argc, char ** argv) {
             for (int t:{17,4,99}) close(bf16.decode(t),half.decode(t),.01f);
         }
         engine.reset();
-        for (size_t i=0;i<tokens.size();++i) close(expected[i],engine.decode(tokens[i]),gpu?.004f:0.f);
-        close(continuation,engine.decode(17),gpu?.004f:0.f);
+        for (size_t i=0;i<tokens.size();++i) close(expected[i],engine.decode(tokens[i]),gpu?tolerance:0.f);
+        close(continuation,engine.decode(17),gpu?tolerance:0.f);
         engine.reset();
         size_t offset=0;
         for (int n:{1,3,2,6,12}) {
             auto chunk=engine.prefill({tokens.begin()+offset,tokens.begin()+offset+n});
-            for (const auto & step:chunk) close(expected[offset++],step,gpu?.004f:0.f);
+            for (const auto & step:chunk) close(expected[offset++],step,gpu?tolerance:0.f);
         }
-        close(continuation,engine.decode(17),gpu?.004f:0.f);
+        close(continuation,engine.decode(17),gpu?tolerance:0.f);
         engine.reset();
         const auto replay=engine.prefill(tokens);
         for (size_t i=0;i<tokens.size();++i) close(expected[i],replay[i],0);
@@ -84,7 +88,7 @@ int main(int argc, char ** argv) {
         const auto compact=engine.prefill(tokens,false);
         require(engine.sample()==sampled,"Compact prefill changed token selection");
         for (const auto & step:compact) require(step.logits.empty() && (!gpu || step.selections.empty()),"Compact prefill downloaded diagnostics");
-        close(continuation,engine.decode(17),gpu?.004f:0.f);
+        close(continuation,engine.decode(17),gpu?tolerance:0.f);
         require(engine.prefill({}).empty(),"Empty prefill changed sequence");
         if (gpu) {
             // Internal sublayer ranges must preserve layer order, recurrence,
@@ -95,7 +99,7 @@ int main(int argc, char ** argv) {
                 split_options.prefill_attention_tile=0;
                 tidal::Engine split(argv[1],split_options);
                 auto actual=split.prefill(tokens);
-                for (size_t i=0;i<tokens.size();++i) close(expected[i],actual[i],.004f);
+                for (size_t i=0;i<tokens.size();++i) close(expected[i],actual[i],tolerance);
                 const auto s=split.statistics();
                 require(s.prefill_layers==uint64_t(split.config().layers) && s.prefill_tokens==tokens.size(),"Internal ranges changed layer/token counts");
                 require(s.prefill_chunk_max_tokens<=uint64_t(width) && s.prefill_chunk_min_tokens>=1,"Explicit range bound ignored");
@@ -116,14 +120,14 @@ int main(int argc, char ** argv) {
                     (void)phase;
                     require(next==int(tokens.size()),"Chunk profile omitted or duplicated prompt tokens");
                 }
-                close(continuation,split.decode(17),.004f);
+                close(continuation,split.decode(17),tolerance);
             }
             options.profile=tidal::ProfileMode::Phases;
             options.prefill_memory_limit=engine.model_info().weight_buffer_bytes;
             tidal::Engine pressured(argv[1],options);
             const auto actual=pressured.prefill(tokens);
             // Pressure can change the automatic GEMM partition and reduction order.
-            for (size_t i=0;i<tokens.size();++i) close(expected[i],actual[i],.004f);
+            for (size_t i=0;i<tokens.size();++i) close(expected[i],actual[i],tolerance);
             const auto s=pressured.statistics();
             require(s.prefill_weight_evictions && s.prefill_weight_reloads,"Pressure did not evict/reload weights");
             bool restored=false;
@@ -131,7 +135,7 @@ int main(int argc, char ** argv) {
                 if (e.phase=="prefill.restore") restored=true;
                 if (restored) require(e.category!="graph","Weights restored before prefill graph completion");
             }
-            close(continuation,pressured.decode(17),.004f);
+            close(continuation,pressured.decode(17),tolerance);
             options.prefill_memory_limit=1;
             tidal::Engine tiny(argv[1],options);
             bool rejected=false;
@@ -162,21 +166,21 @@ int main(int argc, char ** argv) {
             for (const auto & e:hybrid.profile_events())
                 require(!(e.category=="graph" && e.phase.rfind("prefill.",0)==0), "Hybrid batch built a layer-major graph");
             for (size_t i=0;i<tokens.size();++i) {
-                close(expected[i],actual[i],.004f);
-                close(sequential.decode(tokens[i]),actual[i],.004f);
+                close(expected[i],actual[i],tolerance);
+                close(sequential.decode(tokens[i]),actual[i],tolerance);
             }
             const auto hybrid_continuation=hybrid.decode(17);
-            close(continuation,hybrid_continuation,.004f);
-            close(sequential.decode(17),hybrid_continuation,.004f);
+            close(continuation,hybrid_continuation,tolerance);
+            close(sequential.decode(17),hybrid_continuation,tolerance);
             // Batches continue any prefix, including ones written by decode.
             hybrid.reset();
             size_t offset=0;
             for (int n:{1,3,-1,6,13}) {
-                if (n<0) { close(expected[offset],hybrid.decode(tokens[offset]),.004f); ++offset; continue; }
-                for (const auto & step:hybrid.prefill({tokens.begin()+offset,tokens.begin()+offset+n})) close(expected[offset++],step,.004f);
+                if (n<0) { close(expected[offset],hybrid.decode(tokens[offset]),tolerance); ++offset; continue; }
+                for (const auto & step:hybrid.prefill({tokens.begin()+offset,tokens.begin()+offset+n})) close(expected[offset++],step,tolerance);
             }
             require(offset==tokens.size(),"Hybrid partition must cover the prompt");
-            close(continuation,hybrid.decode(17),.004f);
+            close(continuation,hybrid.decode(17),tolerance);
             hybrid.reset();
             const auto replay=hybrid.prefill(tokens);
             for (size_t i=0;i<tokens.size();++i) close(actual[i],replay[i],0);
@@ -203,9 +207,9 @@ int main(int argc, char ** argv) {
             auto target=whole.prefill(long_tokens);
             auto prefix=extended.prefill({long_tokens.begin(),long_tokens.begin()+300});
             auto suffix=extended.prefill({long_tokens.begin()+300,long_tokens.end()});
-            for (size_t i=0;i<prefix.size();++i) close(target[i],prefix[i],.004f);
-            for (size_t i=0;i<suffix.size();++i) close(target[300+i],suffix[i],.004f);
-            close(whole.decode(17),extended.decode(17),.004f);
+            for (size_t i=0;i<prefix.size();++i) close(target[i],prefix[i],tolerance);
+            for (size_t i=0;i<suffix.size();++i) close(target[300+i],suffix[i],tolerance);
+            close(whole.decode(17),extended.decode(17),tolerance);
         }
         std::cout << "Layer order, GPU attention, KV export, prefix continuation, reset, pressure and failure recovery passed\n";
     } catch(const std::exception & e) {std::cerr<<e.what()<<'\n';return 1;}

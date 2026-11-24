@@ -34,7 +34,7 @@ weights live, and the encoder runs where its weights are:
 - `gpu`: weights in VRAM, encoder graph on the CUDA device.
 - `cpu`: weights in system memory, encoder graph on CPU threads (`--threads`);
   no VRAM is used by the tower, at the cost of slower image encoding.
-- `auto` (default): `gpu` with `--backend cuda`, `cpu` with `--backend cpu`.
+- `auto` (default): `gpu` with `--backend cuda` or `vulkan`, `cpu` with `--backend cpu`.
 
 There is no silent fallback: an unsupported operation or a failed allocation is
 an error. Matrices keep their stored type (F32, F16, BF16, Q8_0, ...) when the

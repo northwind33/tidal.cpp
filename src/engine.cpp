@@ -6,10 +6,8 @@
 #include "kv_export.hpp"
 #include "profiler.hpp"
 #include "vision.hpp"
+#include "device.hpp"
 #include "ggml-cpu.h"
-#ifdef TIDAL_CUDA
-#include "ggml-cuda.h"
-#endif
 
 #include <algorithm>
 #include <array>
@@ -37,27 +35,11 @@ Context context(size_t bytes) {
 Backend make_backend(const Options & opts) {
     if (opts.kv_placement != KVPlacement::CPU && opts.kv_placement != KVPlacement::GPU)
         throw std::invalid_argument("Invalid KV placement");
-    if (opts.kv_placement == KVPlacement::GPU && opts.backend != "cuda")
-        throw std::invalid_argument("GPU KV placement requires --backend cuda; no CPU fallback");
+    if (opts.kv_placement == KVPlacement::GPU && !gpu_backend(opts.backend))
+        throw std::invalid_argument("GPU KV placement requires a GPU backend (--backend cuda or vulkan); no CPU fallback");
     if (opts.threads < 1 || opts.threads > 256 || opts.device < 0)
-        throw std::invalid_argument("Invalid thread count or CUDA device index");
-    ggml_backend_t raw = nullptr;
-    if (opts.backend == "cpu") {
-        raw = ggml_backend_cpu_init();
-        if (raw) ggml_backend_cpu_set_n_threads(raw, opts.threads);
-    } else if (opts.backend == "cuda") {
-#ifdef TIDAL_CUDA
-        if (opts.device >= ggml_backend_cuda_get_device_count())
-            throw std::runtime_error("Requested CUDA device is unavailable; no CPU fallback");
-        raw = ggml_backend_cuda_init(opts.device);
-#else
-        throw std::runtime_error("CUDA was not compiled: rebuild with -DTIDAL_CUDA=ON, or explicitly use --backend cpu for reference testing");
-#endif
-    } else {
-        throw std::invalid_argument("Backend must be cuda or cpu");
-    }
-    if (!raw) throw std::runtime_error("Failed to initialize " + opts.backend + "; no CPU fallback");
-    return Backend(raw, ggml_backend_free);
+        throw std::invalid_argument("Invalid thread count or device index");
+    return init_backend(opts.backend, opts.device, opts.threads);
 }
 
 // Each phase owns its graph storage. All nodes go to one backend; no scheduler
@@ -118,8 +100,11 @@ public:
     ggml_tensor * finite = nullptr;
     int kv_padded = 0;
     // Reusable CPU-KV decode segments: one I32 input carries the per-token
-    // scalars {position, index-cache row, raw-index ring row, block start}.
-    ggml_tensor * scalars = nullptr;
+    // scalars {position, index-cache row, raw-index ring row}, another the
+    // MRoPE position {t, h, w, t} of the current block's first token. RoPE
+    // positions must start a buffer-aligned tensor: Vulkan's RoPE ignores the
+    // offset of a position view that is not aligned to its storage buffer.
+    ggml_tensor * scalars = nullptr, * block_positions = nullptr;
     ggml_tensor * block_mask = nullptr;   // 0 for complete QSA blocks, -inf beyond
     int qsa_padded = 0;                   // scored block count, fixed per graph
     ggml_tensor * input(ggml_type type, int64_t n) {
@@ -282,6 +267,8 @@ struct Prepared { ggml_tensor * q, * k, * v, * scores, * top; };
 
 struct Engine::Impl {
     Options options;
+    // The model runs on a GPU backend (CUDA or Vulkan); false for the CPU reference.
+    bool gpu;
     Backend backend;
     Model model;
     Config c;
@@ -368,7 +355,7 @@ struct Engine::Impl {
     std::unique_ptr<Graph> decode_graph;
 
     Impl(const std::string & path, Options opts)
-        : options(std::move(opts)), backend(make_backend(options)), model(path, backend.get(), options.mtp, options.mtp_model), c(model.config),
+        : options(std::move(opts)), gpu(gpu_backend(options.backend)), backend(make_backend(options)), model(path, backend.get(), options.mtp, options.mtp_model), c(model.config),
           profiler(options.profile, options.nvtx, options.profile_event_limit), state_context(context(1024 * 1024)), states(c.layers) {
         if (options.prefill_chunk_tokens < 0 || options.prefill_attention_tile < 0 || options.prefill_attention_tile > 4096 ||
             (options.prefill_precision != PrefillPrecision::FP16 && options.prefill_precision != PrefillPrecision::BF16) ||
@@ -381,7 +368,7 @@ struct Engine::Impl {
         if (options.context) c.context = options.context;
         auto * ctx = state_context.get();
         hidden = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, c.hidden, c.branches);
-        if (options.kv_placement == KVPlacement::CPU && options.backend == "cuda" && options.hybrid_batch_tokens) {
+        if (options.kv_placement == KVPlacement::CPU && gpu && options.hybrid_batch_tokens) {
             const int n = options.hybrid_batch_tokens;
             batch_hidden = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, c.hidden, c.branches, n);
             batch_gate = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, int64_t(c.q_heads) * c.head_dim, n);
@@ -392,7 +379,7 @@ struct Engine::Impl {
         if (options.max_draft_tokens) {
             spec_tokens = options.max_draft_tokens + 1;
             if (!batch_hidden || spec_tokens > options.hybrid_batch_tokens)
-                throw std::invalid_argument("Speculative decoding requires CUDA, CPU KV and hybrid batches of at least max_draft_tokens + 1");
+                throw std::invalid_argument("Speculative decoding requires a GPU backend, CPU KV and hybrid batches of at least max_draft_tokens + 1");
             if (!c.ple.layers.empty()) throw std::invalid_argument("Speculative decoding does not support PLE models");
             for (int i = 0; i < spec_tokens; ++i) spec_logits.push_back(ggml_new_tensor_1d(ctx, GGML_TYPE_F32, c.vocab));
             spec_hidden = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, int64_t(c.hidden) * c.branches, spec_tokens);
@@ -521,7 +508,7 @@ struct Engine::Impl {
     }
     ggml_type cpu_kv_type() const { return options.cpu_kv_precision == CpuKVPrecision::FP16 ? GGML_TYPE_F16 : GGML_TYPE_BF16; }
     Graph graph(const std::string & phase, int layer = -1, int token_offset = 0) {
-        return Graph(prefill_backend ? prefill_backend.get() : backend.get(), stats, options.backend == "cuda", profiler, phase, position + token_offset, layer, prefill_memory);
+        return Graph(prefill_backend ? prefill_backend.get() : backend.get(), stats, gpu, profiler, phase, position + token_offset, layer, prefill_memory);
     }
     // Persistent GPU KV keeps every decode operation on the device, so a token
     // runs as one graph with one synchronization on a reused compute buffer.
@@ -559,6 +546,37 @@ struct Engine::Impl {
         };
         copy(k, s.device_keys); copy(v, s.device_values);
     }
+    // Whether the backend has the fused TOP_K_MASK operator (probed once).
+    int top_k_mask_probe = -1;
+    bool native_top_k_mask() {
+        if (top_k_mask_probe < 0) {
+            auto probe = context(64 * 1024);
+            auto * ctx = probe.get();
+            auto * op = ggml_top_k_mask(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 2 * c.block_size, 1),
+                ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 1, 1), ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1, 1),
+                ggml_new_tensor_2d(ctx, GGML_TYPE_I32, c.block_size, 1), ggml_new_tensor_2d(ctx, GGML_TYPE_I32, c.block_size, 1));
+            top_k_mask_probe = ggml_backend_supports_op(backend.get(), op) ? 1 : 0;
+        }
+        return top_k_mask_probe == 1;
+    }
+    // The sparse QSA mask for backends without TOP_K_MASK (Vulkan), composed on
+    // the device. `mask` is the causal mask [n_kv, rows] and `top` [k, rows] the
+    // picked blocks of each row. `open` [blocks, rows] is 0 for the blocks a row
+    // cannot pick (they hold its incomplete tail or lie beyond it) and -inf for
+    // its complete blocks; null when every block is complete for every row.
+    // Cells of unpicked complete blocks become -inf, all others keep `mask`.
+    ggml_tensor * composed_top_k_mask(Graph & g, ggml_tensor * mask, ggml_tensor * top, ggml_tensor * open, int blocks) {
+        const int64_t rows = mask->ne[1], k = top->ne[0], cells = int64_t(blocks) * c.block_size;
+        auto * kept = open ? ggml_reshape_3d(g.c(), open, 1, blocks, rows)
+            : ggml_fill(g.c(), ggml_new_tensor_3d(g.c(), GGML_TYPE_F32, 1, blocks, rows), -INFINITY);
+        // In-place row writes: picks of a row are distinct blocks.
+        kept = ggml_set_rows(g.c(), kept, ggml_fill(g.c(), ggml_new_tensor_3d(g.c(), GGML_TYPE_F32, 1, k, rows), 0),
+                             ggml_reshape_2d(g.c(), top, k, rows));
+        auto * sparse = ggml_reshape_2d(g.c(), ggml_repeat_4d(g.c(), kept, c.block_size, blocks, rows, 1), cells, rows);
+        if (mask->ne[0] > cells)
+            sparse = ggml_concat(g.c(), sparse, ggml_fill(g.c(), ggml_new_tensor_2d(g.c(), GGML_TYPE_F32, mask->ne[0] - cells, rows), 0), 0);
+        return ggml_add(g.c(), mask, sparse);
+    }
     ggml_tensor * flash_attention(Graph & g, ggml_tensor * q, ggml_tensor * keys, ggml_tensor * values,
                                   ggml_tensor * mask, int count, int visible) {
         // FlashAttention reads a permuted Q directly; padding is needed only
@@ -594,7 +612,10 @@ struct Engine::Impl {
         append_device_kv(g, s, k, v, position, 1);
         auto * mask = g.mask_input && g.kv_padded == padded ? ggml_reshape_2d(g.c(), g.mask_input, padded, 1)
             : ggml_diag_mask_inf(g.c(), ggml_fill(g.c(), ggml_new_tensor_2d(g.c(), GGML_TYPE_F32, padded, 1), 0), position);
-        if (top) {
+        if (top && !native_top_k_mask()) {
+            // Every scored block is complete, so each pick is live.
+            mask = composed_top_k_mask(g, mask, top, nullptr, visible/c.block_size);
+        } else if (top) {
             const int blocks = visible/c.block_size;
             std::vector<int32_t> extra(c.block_size, -1);
             for (int i=blocks*c.block_size; i<visible; ++i) extra[i-blocks*c.block_size] = i;
@@ -691,7 +712,7 @@ struct Engine::Impl {
     // The state buffer is cleared by reset(), so derived constants are rebuilt there.
     void refresh_derived_weights() {
         if (hc_norm_scaled.empty() && gdn_neg_exp_a.empty()) return;
-        Graph g(backend.get(), stats, options.backend == "cuda", profiler, "init.derived", 0, -1, nullptr, nullptr, 4096);
+        Graph g(backend.get(), stats, gpu, profiler, "init.derived", 0, -1, nullptr, nullptr, 4096);
         for (const auto & [n, t] : hc_norm_scaled) g.add(ggml_cpy(g.c(), ggml_scale(g.c(), weight(n), 1.0f / c.branches), t));
         for (const auto & [l, t] : gdn_neg_exp_a)
             g.add(ggml_cpy(g.c(), ggml_neg(g.c(), ggml_exp(g.c(), weight("blk." + std::to_string(l) + ".gdn.a_log"))), t));
@@ -933,9 +954,10 @@ struct Engine::Impl {
                                                            size_t(i) * c.index_dim * sizeof(float)));
             pooled = ggml_scale(g.c(), pooled, 1.0f / c.block_size);
             // Block keys rotate at the MRoPE position of the block's first token,
-            // which may be an image position (scalars 3-6: t, h, w, t).
+            // which may be an image position.
+            if (!g.block_positions) g.block_positions = g.input(GGML_TYPE_I32, 4);
             pooled = rope_multi(g, ggml_reshape_3d(g.c(), norm(g, pooled, p + "index.k_norm"), c.index_dim, 1, 1),
-                                ggml_view_1d(g.c(), g.scalars, 4, 3 * sizeof(int32_t)));
+                                g.block_positions);
             g.add(ggml_set_rows(g.c(), s.index_cache, ggml_reshape_2d(g.c(), pooled, c.index_dim, 1), scalar(1)));
             g.add(ggml_set_rows(g.c(), s.raw_index, ggml_reshape_2d(g.c(), raw, c.index_dim, 1), scalar(2)));
             ggml_tensor * top = nullptr, * scores = nullptr;
@@ -1492,21 +1514,28 @@ struct Engine::Impl {
                     scores = ggml_reshape_2d(g.c(), ggml_sum_rows(g.c(), ggml_cont(g.c(), ggml_permute(g.c(), scores, 1, 0, 2, 3))), blocks, queries_count);
                     scores = ggml_scale(g.c(), scores, 1.0f/std::sqrt(float(c.index_dim)));
                     std::vector<float> completed(queries_count);
-                    std::vector<int32_t> extra(size_t(queries_count)*c.block_size, -1), mapping(size_t(blocks)*c.block_size);
-                    std::iota(mapping.begin(), mapping.end(), 0);
-                    for (int i=0; i<queries_count; ++i) {
-                        const int visible = position+first+offset+i+1, full = visible/c.block_size;
-                        completed[i] = float(full);
-                        for (int j=full*c.block_size; j<visible; ++j) extra[size_t(i)*c.block_size+j-full*c.block_size] = j;
-                    }
+                    for (int i=0; i<queries_count; ++i) completed[i] = float((position+first+offset+i+1)/c.block_size);
                     auto * eligible = ggml_sub(g.c(), ggml_repeat(g.c(), ggml_reshape_2d(g.c(), g.floats(completed), 1, queries_count), scores),
                         ggml_arange(g.c(), 0, float(blocks), 1));
                     scores = ggml_add(g.c(), scores, ggml_log(g.c(), ggml_step(g.c(), eligible)));
                     top = ggml_cont(g.c(), ggml_top_k(g.c(), scores, std::min(c.top_blocks, blocks)));
                     ggml_set_name(top, (p+"index.batch_top_k").c_str());
-                    mask = ggml_top_k_mask(g.c(), mask, top, scores,
-                        ggml_reshape_2d(g.c(), g.integers(mapping), c.block_size, blocks),
-                        ggml_reshape_2d(g.c(), g.integers(extra), c.block_size, queries_count));
+                    if (native_top_k_mask()) {
+                        std::vector<int32_t> extra(size_t(queries_count)*c.block_size, -1), mapping(size_t(blocks)*c.block_size);
+                        std::iota(mapping.begin(), mapping.end(), 0);
+                        for (int i=0; i<queries_count; ++i) {
+                            const int visible = position+first+offset+i+1, full = visible/c.block_size;
+                            for (int j=full*c.block_size; j<visible; ++j) extra[size_t(i)*c.block_size+j-full*c.block_size] = j;
+                        }
+                        mask = ggml_top_k_mask(g.c(), mask, top, scores,
+                            ggml_reshape_2d(g.c(), g.integers(mapping), c.block_size, blocks),
+                            ggml_reshape_2d(g.c(), g.integers(extra), c.block_size, queries_count));
+                    } else {
+                        // eligible is completed - block: 0.5 - eligible is positive
+                        // exactly for the blocks a row cannot pick.
+                        auto * open = ggml_log(g.c(), ggml_step(g.c(), ggml_scale_bias(g.c(), eligible, -1.0f, 0.5f)));
+                        mask = composed_top_k_mask(g, mask, top, open, blocks);
+                    }
                     if (capture) g.add(top);
                 }
                 auto * cropped = flash_attention(g, q, compute_keys, compute_values, mask, queries_count, visible_end);
@@ -2047,7 +2076,7 @@ struct Engine::Impl {
         decode_graph.reset();
         hybrid.clear();
         std::vector<Step> result; result.reserve(tokens.size());
-        if (options.backend == "cpu") {
+        if (!gpu) {
             const auto hashes = pending_hash;
             for (size_t i = 0; i < tokens.size(); ++i) {
                 injected_row = injected.empty() ? nullptr : injected[i];
@@ -2065,7 +2094,7 @@ struct Engine::Impl {
             {
                 std::unique_ptr<KVExporter> exporter;
                 if (options.kv_placement == KVPlacement::CPU) {
-                    exporter = std::make_unique<KVExporter>(options.device, stats, profiler);
+                    exporter = std::make_unique<KVExporter>(backend.get(), stats, profiler);
                     memory.reclaim_completed = [&] { exporter->reap(); };
                     memory.wait_transfers = [&] { exporter->finish(); };
                 }
@@ -2163,7 +2192,7 @@ struct Engine::Impl {
         const bool rebuild = !decode_graph || !reusable || decode_graph->kv_padded != padded;
         if (rebuild) {
             decode_graph.reset();
-            decode_graph = std::make_unique<Graph>(backend.get(), stats, options.backend == "cuda", profiler, "decode", position, -1,
+            decode_graph = std::make_unique<Graph>(backend.get(), stats, gpu, profiler, "decode", position, -1,
                                                    nullptr, decode_allocator_get(), 16384);
             auto & g = *decode_graph;
             g.kv_padded = padded;
@@ -2235,13 +2264,13 @@ struct Engine::Impl {
     // (see Graph::scalars); padded is then the scored QSA block count.
     Segment build_segment(int finished, ggml_gallocr * allocator, int32_t token, bool capture, int padded = -1) {
         Segment seg;
-        seg.g = std::make_unique<Graph>(backend.get(), stats, options.backend == "cuda", profiler, "hybrid.segment",
+        seg.g = std::make_unique<Graph>(backend.get(), stats, gpu, profiler, "hybrid.segment",
                                         position, -1, nullptr, allocator, 16384);
         auto & g = *seg.g;
         const bool reusable = padded >= 0;
         if (reusable) {
-            // {rope position, index-cache row, raw-index ring row, block start t, h, w, t, pad}
-            g.scalars = g.input(GGML_TYPE_I32, 8);
+            // {rope position, index-cache row, raw-index ring row}
+            g.scalars = g.input(GGML_TYPE_I32, 3);
             g.position_input = ggml_view_1d(g.c(), g.scalars, 1, 0);
             g.qsa_padded = padded;
             if (padded > 0) { g.block_mask = g.input(GGML_TYPE_F32, padded); ggml_set_output(g.block_mask); }
@@ -2328,12 +2357,13 @@ struct Engine::Impl {
             hybrid.complete = complete;
         }
         const auto block = rope_entry(sparse ? position / c.block_size * c.block_size : 0);
-        const int32_t scalars[8] = {rope_entry(position)[0], sparse ? position / c.block_size : 0, sparse ? position % c.block_size : 0,
-                                    block[0], block[1], block[2], block[0], 0};
+        const int32_t scalars[3] = {rope_entry(position)[0], sparse ? position / c.block_size : 0, sparse ? position % c.block_size : 0};
+        const int32_t block_positions[4] = {block[0], block[1], block[2], block[0]};
         std::vector<float> output;
         for (size_t i = 0; i < hybrid.segments.size(); ++i) {
             auto & seg = hybrid.segments[i];
             seg.g->put(seg.g->scalars, scalars, sizeof(scalars));
+            if (seg.g->block_positions) seg.g->put(seg.g->block_positions, block_positions, sizeof(block_positions));
             if (i == 0) seg.g->put(seg.g->token_input, &token, sizeof(token));
             else seg.g->put(seg.input, output.data(), output.size() * sizeof(float));
             seg.g->launch();

@@ -21,7 +21,7 @@ def execute(command, log):
         subprocess.run(list(map(str,command)),stdout=output,stderr=subprocess.STDOUT,check=True,timeout=900)
 
 
-def isolated_matrices(ref, binary, model, log):
+def isolated_matrices(ref, binary, model, log, backend):
     """Compare every first-token matvec with identical inputs, independently.
 
     Whole Q8 trajectories can diverge when tiny reduction differences cross an
@@ -36,7 +36,7 @@ def isolated_matrices(ref, binary, model, log):
     original = ref.mm
     count = 0
     with log.open('w') as stderr:
-        process = subprocess.Popen([str(binary), str(model), 'cuda'], stdin=subprocess.PIPE,
+        process = subprocess.Popen([str(binary), str(model), backend], stdin=subprocess.PIPE,
                                    stdout=subprocess.PIPE, stderr=stderr, text=True)
         def compare(name, x):
             nonlocal count
@@ -72,22 +72,25 @@ def main():
     p.add_argument('--model-dir',type=Path,required=True)
     p.add_argument('--output-dir',type=Path,default=Path('build/qwen35-validation/real'))
     p.add_argument('--llama-reference',type=Path,help='Optional separately built llama.cpp oracle helper')
-    args=p.parse_args();out=args.output_dir;out.mkdir(parents=True,exist_ok=True)
+    p.add_argument('--backend',choices=['cuda','vulkan'],default='cuda')
+    args=p.parse_args();out=args.output_dir;out.mkdir(parents=True,exist_ok=True);backend=args.backend
     reports=[]
     for kind in ['BF16','Q8_0']:
         model=args.model_dir/f'Qwen3.5-0.8B-{kind}.gguf';trace=out/f'{kind}.trace.json'
-        execute([args.bin_dir/'tidal-cli','--model',model,'--backend','cuda','--context',256,
+        execute([args.bin_dir/'tidal-cli','--model',model,'--backend',backend,'--context',256,
                  '--tokens',','.join(map(str,PROMPT)),'--steps',16,'--repeat',2,'--json',trace],out/f'{kind}.log')
         data=json.loads(trace.read_text());tokens=PROMPT+data['generated']
         assert data['generated']==[19,248046], data['generated']  # "4", then the GGUF EOS token.
         assert data['model']['converted_tensors']==0 and data['model']['skipped_tensors']==15
-        ref=Qwen35Reference(model,'cuda')
+        ref=Qwen35Reference(model,backend)
         assert ref.c['embedding_length']==1024 and ref.layers==24
-        placement(data,dict(ref.c,vocab=248320),len(tokens),'cuda',ref.recurrent)
-        matrices = isolated_matrices(ref, args.bin_dir/'tidal-matvec-test', model, out/f'{kind}-matvec.log')
+        placement(data,dict(ref.c,vocab=248320),len(tokens),backend,ref.recurrent)
+        matrices = isolated_matrices(ref, args.bin_dir/'tidal-matvec-test', model, out/f'{kind}-matvec.log', backend)
         max_nrmse=max_abs=0.
         for i,token in enumerate(tokens):
+            # The prompt runs as one hybrid batch (batched matrices, CPU attention).
             ref.prefill_columns = len(PROMPT) if i<len(PROMPT) else 0
+            ref.cpu_batch_attention = True
             ref.prefill_head_columns = ref.prefill_columns if i!=len(PROMPT)-1 else 0
             expected,selected=ref.decode(token);actual=np.asarray(data['trace'][i]['logits'])
             assert np.isfinite(actual).all() and selected==data['trace'][i]['selections']
@@ -95,7 +98,10 @@ def main():
             # Q8 activation scale/code boundaries amplify tiny differences over
             # 24 layers. Tight isolated checks above and all-token argmax below
             # complement this coarse trajectory guard; it is not BF16 accuracy.
-            assert nrmse < (.005 if kind=='BF16' else .1), (kind,i,nrmse)
+            # Vulkan prompt batches also round activations of BF16 weights to
+            # BF16, whose rounding boundaries amplify the same way.
+            bound = .1 if kind!='BF16' else .02 if backend=='vulkan' else .005
+            assert nrmse < bound, (kind,i,nrmse)
             assert int(actual.argmax())==int(expected.argmax()), (kind,i,'argmax')
             if len(PROMPT)-1<=i<len(tokens)-1:assert int(expected.argmax())==tokens[i+1],(kind,i,'greedy')
             max_nrmse=max(max_nrmse,nrmse);max_abs=max(max_abs,float(np.max(abs(actual-expected))))
@@ -104,12 +110,12 @@ def main():
                     isolated_matvecs=matrices)
         del ref
         profile=out/f'{kind}.profile.json'
-        execute([args.bin_dir/'tidal-bench','--model',model,'--backend','cuda','--context',32,
+        execute([args.bin_dir/'tidal-bench','--model',model,'--backend',backend,'--context',32,
                  '--tokens',','.join(map(str,PROMPT[:2])),'--steps',1,'--warmup',0,'--repetitions',1,
                  '--profile','nodes','--json',profile],out/f'{kind}-profile.log')
         profile_data=json.loads(profile.read_text())
         assert profile_data['profile']['dropped_events']==0
-        profile_placement(profile_data['profile']['events'], 'cuda')
+        profile_placement(profile_data['profile']['events'], backend)
         report['node_placement']=True
         if args.llama_reference:
             llama=out/f'{kind}-llama.f32'
@@ -123,7 +129,7 @@ def main():
         reports.append(report)
         print(json.dumps(report),flush=True)
     (out/'report.json').write_text(json.dumps(reports,indent=2)+'\n')
-    print('Public Qwen3.5-0.8B BF16/Q8_0 CUDA/CPU split verification passed')
+    print(f'Public Qwen3.5-0.8B BF16/Q8_0 {backend}/CPU split verification passed')
 
 
 if __name__=='__main__':main()

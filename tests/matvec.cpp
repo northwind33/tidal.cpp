@@ -1,8 +1,6 @@
 #include "internal.hpp"
+#include "device.hpp"
 #include "ggml-cpu.h"
-#ifdef TIDAL_CUDA
-#include "ggml-cuda.h"
-#endif
 
 #include <iomanip>
 #include <iostream>
@@ -12,22 +10,8 @@
 // This isolates matvec semantics from recurrent error amplification.
 int main(int argc, char ** argv) {
     try {
-        if (argc != 3) throw std::invalid_argument("Expected model path and cpu|cuda");
-        const std::string requested = argv[2];
-        tidal::Backend backend(nullptr, ggml_backend_free);
-        if (requested == "cpu") {
-            backend.reset(ggml_backend_cpu_init());
-            if (backend) ggml_backend_cpu_set_n_threads(backend.get(), 2);
-        } else if (requested == "cuda") {
-#ifdef TIDAL_CUDA
-            backend.reset(ggml_backend_cuda_init(0));
-#else
-            throw std::runtime_error("CUDA was not compiled");
-#endif
-        } else {
-            throw std::invalid_argument("Expected cpu|cuda");
-        }
-        if (!backend) throw std::runtime_error("Backend initialization failed");
+        if (argc != 3) throw std::invalid_argument("Expected model path and cpu|cuda|vulkan");
+        auto backend = tidal::init_backend(argv[2], 0, 2);
         tidal::Model model(argv[1], backend.get());
         std::cout << std::setprecision(9);
         for (std::string name; std::cin >> name;) {

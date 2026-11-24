@@ -26,7 +26,7 @@ batch path; the CPU backend retains sequential reference execution.
 The following placement table describes **default decoding**. CUDA prefill keeps the
 active layer’s KV and attention computation on GPU temporarily.
 
-| Work / storage | `--backend cuda` | `--backend cpu` |
+| Work / storage | `--backend cuda` or `vulkan` | `--backend cpu` |
 |---|---|---|
 | Quantized or unquantized matrix weights | GPU | CPU |
 | GDN convolution, gates, recurrent state and output | GPU | CPU |
@@ -37,8 +37,9 @@ active layer’s KV and attention computation on GPU temporarily.
 | QSA raw-key pooling, compressed BF16 index cache, scores and top-k | GPU | CPU |
 | Main BF16 KV cache, full-prefix or selected QK, stable softmax, weighted V | **CPU** | CPU |
 
-CUDA is the default execution request. Missing CUDA or an unsupported operation
-causes an error; there is no automatic CPU fallback. The CPU mode is an explicit
+CUDA is the default execution request; `--backend vulkan` runs the same GPU work
+through ggml's Vulkan backend (see [Vulkan](docs/vulkan.md)). A missing backend or
+an unsupported operation causes an error; there is no automatic CPU fallback. The CPU mode is an explicit
 reference/testing mode. In the default CPU KV mode, current Q/K/V cross to the host; QSA additionally downloads
 selected block IDs. The attention output returns to the GPU. The full main KV cache
 stays in RAM. Tokenization and host orchestration use CPU. Token selection defaults
@@ -66,7 +67,15 @@ cmake --build build -j
 cmake -S . -B build-cuda -DCMAKE_BUILD_TYPE=Release \
   -DTIDAL_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=75
 cmake --build build-cuda -j
+
+# Vulkan build (Vulkan headers and loader, glslc and SPIRV-Headers)
+cmake -S . -B build-vulkan -DCMAKE_BUILD_TYPE=Release -DTIDAL_VULKAN=ON
+cmake --build build-vulkan -j
 ```
+
+`TIDAL_CUDA` and `TIDAL_VULKAN` may be combined; `--backend` then selects one at run
+time. The [Vulkan guide](docs/vulkan.md) covers its requirements, sampling and
+numerical differences from CUDA.
 
 For another NVIDIA GPU, use its compute capability instead of `75`. The graph uses
 F32 activations/recurrent state and ggml conversions for BF16 storage, so it does

@@ -1,4 +1,5 @@
 #include "tidal/tidal.hpp"
+#include "backend.hpp"
 
 #include <algorithm>
 #include <iostream>
@@ -125,7 +126,7 @@ template<class F> void rejects(F f) {
 int main(int argc, char ** argv) {
     try {
         if (argc != 3) throw std::runtime_error("Usage: tidal-state-test model.gguf cpu|cuda");
-        tidal::Engine engine(argv[1], {argv[2], 0, 2});
+        tidal::Engine engine(argv[1], test_options(argv[2]));
         const std::vector<int32_t> tokens{0, 2, 7, 7, 11, 3, 255, 4, 1, 2, 7, 0, 0, 11, 5, 3, 6, 4, 9, 10};
         // Compare exact replay with the same partition. Batched CUDA reductions
         // need not be bit-identical to single-token kernels; independent numeric
@@ -159,7 +160,7 @@ int main(int argc, char ** argv) {
         }
         // Compact decode retains the GPU logits until sample(), and reset must
         // discard both consumed-token history and random state.
-        tidal::Options options{argv[2], 0, 2};
+        tidal::Options options = test_options(argv[2]);
         options.sampling.temperature = .8f;
         options.sampling.top_k = 31;
         options.sampling.top_p = .9f;
@@ -182,9 +183,9 @@ int main(int argc, char ** argv) {
             }
         }
         {
-            tidal::Options options{argv[2], 0, 2};
+            tidal::Options options = test_options(argv[2]);
             prompt_cache(argv[1], options);
-            if (std::string(argv[2]) == "cuda") {
+            if (std::string(argv[2]) != "cpu") {
                 options.kv_placement = tidal::KVPlacement::GPU;
                 prompt_cache(argv[1], options);
             }

@@ -9,13 +9,17 @@ RUN apt-get update \
         curl \
         gdb \
         git \
+        glslc \
+        libvulkan-dev \
         ninja-build \
         openssh-client \
         python3 \
         python3-numpy \
         python3-venv \
+        spirv-headers \
         sudo \
         tmux \
+        vulkan-tools \
     && rm -rf /var/lib/apt/lists/*
 
 # Login shells can replace the image's PATH. Keep nvcc available in VS Code's

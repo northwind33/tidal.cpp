@@ -34,7 +34,8 @@ Sampler::Sampler(int vocab, const SamplingConfig & config, ggml_backend_t backen
 #else
         (void) device;
 #endif
-        if (!device_) throw std::runtime_error("Device sampling is unsupported on this backend; select the CPU sampler explicitly");
+        if (!device_) throw std::runtime_error(std::string("Device sampling is not implemented for ") + ggml_backend_name(backend) +
+                                               "; select the CPU sampler explicitly (--sampler cpu)");
     }
 }
 

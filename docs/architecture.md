@@ -8,7 +8,9 @@ retain the synthetic model contract below. Both default to GPU model graphs with
 BF16 KV storage and CPU QK/softmax/V during decoding. CUDA prefill uses a
 [layer-major GPU path](prefill.md) with temporary device KV, asynchronous host
 export and weight eviction/reload. The explicit CPU backend remains available
-for reference tests.
+for reference tests. The GPU graphs run on CUDA or, with `--backend vulkan`, on
+ggml's Vulkan backend; backends are created in `src/device.cpp`, and
+[Vulkan](vulkan.md) lists where its arithmetic and sampling differ.
 
 The optional `--kv-placement gpu` benchmark mode keeps a persistent, padded
 FP16/BF16 KV allocation per attention layer on CUDA, using the selected

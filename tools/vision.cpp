@@ -58,7 +58,7 @@ int main(int argc, char ** argv) {
             std::cout << "tidal-vision --model MODEL.gguf --vision-model MMPROJ.gguf --images a.png[,b.jpg]\n"
                          "  [--tokens 1,2,IMG,3] [--image-token ID] [--steps 0] [--logits 0|1] [--cached 0|1] [--repeat 1]\n"
                          "  [--json trace.json] [--dump-embeddings PREFIX] [--dump-resized PREFIX] [--placement 0|1]\n"
-                         "  [--backend cuda|cpu] [--device 0] [--threads 4] [--context N]\n"
+                         "  [--backend cuda|vulkan|cpu] [--device 0] [--threads 4] [--context N]\n"
                          "Decodes and encodes each image (PREFIX.N.f32 holds embedding N, PREFIX.N.rgb the resized pixels).\n"
                          "With --tokens, each IMG expands to the image's placeholder tokens and the prompt is\n"
                          "prefilled (prefill_cached with --cached 1), followed by --steps greedy decode steps.\n";

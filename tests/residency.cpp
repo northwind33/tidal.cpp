@@ -3,17 +3,15 @@
 #include "prefill_tensor.hpp"
 #include "prefill_chunks.hpp"
 #include "kv_export.hpp"
+#include "device.hpp"
 #include "ggml-cpu.h"
-#ifdef TIDAL_CUDA
-#include "ggml-cuda.h"
-#endif
 #include <iostream>
 #include <set>
 #include <cstring>
 
 int main(int argc, char ** argv) {
     try {
-        if (argc != 3) throw std::runtime_error("Usage: tidal-residency-test model.gguf cpu|cuda");
+        if (argc != 3) throw std::runtime_error("Usage: tidal-residency-test model.gguf cpu|cuda|vulkan");
         // Exact policy fixture: completed layers before farthest future layers,
         // protected active attention excluded, inactive current FFN last.
         std::vector<tidal::WeightGroup> fixture(7);
@@ -22,11 +20,10 @@ int main(int argc, char ** argv) {
         const std::vector<int> protected_groups{3};
         if (tidal::weight_eviction_order(fixture, 2, protected_groups) != std::vector<int>{1,6,0,5,2,4})
             throw std::runtime_error("Incorrect residency priority");
+        // The CPU reference keeps ggml's default thread count.
         tidal::Backend backend(nullptr, ggml_backend_free);
         if (std::string(argv[2]) == "cpu") backend.reset(ggml_backend_cpu_init());
-#ifdef TIDAL_CUDA
-        else backend.reset(ggml_backend_cuda_init(0));
-#endif
+        else backend = tidal::init_backend(argv[2], 0, 1);
         if (!backend) throw std::runtime_error("Backend unavailable");
         tidal::Model model(argv[1], backend.get());
         std::map<std::string, std::vector<char>> originals;
@@ -183,7 +180,7 @@ int main(int argc, char ** argv) {
                                    reinterpret_cast<const uint16_t*>(original_values.data()),prefix);
             const auto before=stats.prefill_kv_to_host_bytes;
             std::weak_ptr<tidal::PrefillTensorStorage> lifetime=source;
-            tidal::KVExporter exporter(0,stats,profile);
+            tidal::KVExporter exporter(backend.get(),stats,profile);
             exporter.enqueue(source,keys,values,destination,prefix,count-prefix,3);
             source.reset();
             if (lifetime.expired() || !export_memory.workspace_bytes())
