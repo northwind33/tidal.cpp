@@ -577,6 +577,21 @@ struct Engine::Impl {
             sparse = ggml_concat(g.c(), sparse, ggml_fill(g.c(), ggml_new_tensor_2d(g.c(), GGML_TYPE_F32, mask->ne[0] - cells, rows), 0), 0);
         return ggml_add(g.c(), mask, sparse);
     }
+    // The causal mask [n_kv, rows] for rows at positions first.., built on the
+    // device: row i sees cells [0, first+i] and the rest are -inf. ggml 1.0
+    // removed diag_mask_inf and tri takes only square inputs, so the rows x rows
+    // triangle is joined with an open prefix and a closed tail.
+    ggml_tensor * causal_mask(Graph & g, int64_t n_kv, int64_t rows, int64_t first) {
+        GGML_ASSERT(first >= 0 && first + rows <= n_kv);
+        auto * mask = ggml_tri(g.c(), ggml_fill(g.c(), ggml_new_tensor_2d(g.c(), GGML_TYPE_F32, rows, rows), -INFINITY),
+                               GGML_TRI_TYPE_UPPER);
+        if (first > 0)
+            mask = ggml_concat(g.c(), ggml_fill(g.c(), ggml_new_tensor_2d(g.c(), GGML_TYPE_F32, first, rows), 0), mask, 0);
+        if (n_kv > first + rows)
+            mask = ggml_concat(g.c(), mask,
+                ggml_fill(g.c(), ggml_new_tensor_2d(g.c(), GGML_TYPE_F32, n_kv - first - rows, rows), -INFINITY), 0);
+        return mask;
+    }
     ggml_tensor * flash_attention(Graph & g, ggml_tensor * q, ggml_tensor * keys, ggml_tensor * values,
                                   ggml_tensor * mask, int count, int visible) {
         // FlashAttention reads a permuted Q directly; padding is needed only
@@ -611,7 +626,7 @@ struct Engine::Impl {
         const auto p = "blk."+std::to_string(layer)+".";
         append_device_kv(g, s, k, v, position, 1);
         auto * mask = g.mask_input && g.kv_padded == padded ? ggml_reshape_2d(g.c(), g.mask_input, padded, 1)
-            : ggml_diag_mask_inf(g.c(), ggml_fill(g.c(), ggml_new_tensor_2d(g.c(), GGML_TYPE_F32, padded, 1), 0), position);
+            : causal_mask(g, padded, 1, position);
         if (top && !native_top_k_mask()) {
             // Every scored block is complete, so each pick is live.
             mask = composed_top_k_mask(g, mask, top, nullptr, visible/c.block_size);
@@ -1500,8 +1515,7 @@ struct Engine::Impl {
                 auto g = graph("prefill.attention", layer, first+offset);
                 auto * q = ggml_view_3d(g.c(), queries, c.head_dim, c.q_heads, queries_count,
                     queries->nb[1], queries->nb[2], size_t(offset)*queries->nb[2]);
-                auto * mask = ggml_fill(g.c(), ggml_new_tensor_2d(g.c(), GGML_TYPE_F32, visible_padded, queries_count), 0);
-                mask = ggml_diag_mask_inf(g.c(), mask, position+first+offset);
+                auto * mask = causal_mask(g, visible_padded, queries_count, position+first+offset);
                 ggml_tensor * top = nullptr;
                 if (sparse && blocks) {
                     auto * iq = ggml_cont(g.c(), ggml_view_3d(g.c(), index_queries, c.index_dim, c.index_heads, queries_count,
@@ -1608,7 +1622,7 @@ struct Engine::Impl {
         mtp_state.device_kv_size = first;
         append_device_kv(g, mtp_state, k, v, first, m);
         const int visible = first + m, padded = (visible + 255) / 256 * 256;
-        auto * mask = ggml_diag_mask_inf(g.c(), ggml_fill(g.c(), ggml_new_tensor_2d(g.c(), GGML_TYPE_F32, padded, m), 0), first);
+        auto * mask = causal_mask(g, padded, m, first);
         auto * attended = flash_attention(g, q, mtp_state.device_keys, mtp_state.device_values, mask, m, visible);
         attended = ggml_mul(g.c(), ggml_reshape_2d(g.c(), attended, qwidth, m), ggml_sigmoid(g.c(), ggml_reshape_2d(g.c(), gate, qwidth, m)));
         x = ggml_add(g.c(), x, mm(g, p + "attn.out", attended));

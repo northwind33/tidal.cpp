@@ -51,7 +51,7 @@ Sources inspected on 2026-11-04:
   source blob `6b9402efb45edff7854e54efc715a4a50e2383fa`.
 - [llama.cpp graph implementation](https://github.com/ggml-org/llama.cpp/blob/4b29d02629b76160350ded907c64b733d98a54d1/src/models/qwen4exp.cpp),
   source blob `e4848cb77f26c52e97acb42e1240da377e0404c3`.
-- [Pinned ggml](https://github.com/ggml-org/ggml/tree/facdc44a67da17df4433adcc468b424f48e9ded2),
+- [Pinned ggml](https://github.com/ggml-org/ggml/tree/417a024b4fb6bc3116d41af7c067166a039bdf12) (v1.0.0),
   used directly for backend allocation, GGUF, quantization and graph kernels.
 
 The project implements the model equations independently. It does not vendor the

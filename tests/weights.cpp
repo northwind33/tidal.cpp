@@ -57,9 +57,11 @@ int main(int argc, char ** argv) {
             if (ggml_backend_graph_compute(backend.get(), graph) != GGML_STATUS_SUCCESS) throw std::runtime_error("Weight operation failed");
             std::vector<float> result(size_t(ggml_nelements(y)));
             ggml_backend_tensor_get(y, result.data(), 0, result.size() * sizeof(float));
-            const bool rounded_inputs = ggml_backend_is_cpu(backend.get()) || ids;
+            // CPU dot products round activations to BF16 for BF16 weights but keep
+            // F32 for F16 weights (ggml 1.0); device expert kernels round to both.
+            const bool cpu = ggml_backend_is_cpu(backend.get()), rounded_inputs = cpu || ids;
             for (float & value : values) {
-                if (rounded_inputs && weight->type == GGML_TYPE_F16) value = ggml_fp16_to_fp32(ggml_fp32_to_fp16(value));
+                if (!cpu && ids && weight->type == GGML_TYPE_F16) value = ggml_fp16_to_fp32(ggml_fp32_to_fp16(value));
                 if (rounded_inputs && weight->type == GGML_TYPE_BF16) value = ggml_bf16_to_fp32(ggml_fp32_to_bf16(value));
             }
             for (size_t o = 0; o < result.size(); ++o) {

@@ -174,12 +174,13 @@ class Reference:
     def mm(self, name, x, expert=None):
         # Model the pinned backend's single-vector arithmetic independently.
         # CUDA F16/BF16 matvecs with F32 accumulation keep F32 activations;
-        # CPU dot products convert them to the weight's floating-point type.
+        # CPU dot products keep them for F16 weights (ggml 1.0) and round them
+        # to BF16 for BF16 weights. CUDA expert kernels round to the weight type.
         kind = self.types[name]
         x = np.asarray(x, dtype=np.float32)
         if self.backend == "vulkan":
             return vulkan_matmul(self, name, x, expert)
-        if kind == 1 and (self.backend == "cpu" or expert is not None):
+        if kind == 1 and self.backend != "cpu" and expert is not None:
             x = x.astype(np.float16).astype(np.float32)
         elif kind == 30 and (self.backend == "cpu" or expert is not None):
             x = bf16(x)
@@ -197,7 +198,7 @@ class Reference:
                 quant = np.rint(blocks * inv[:, None])
             elif mmq:
                 # CUDA batch MMQ computes 127/amax directly. Q8_0 uses
-                # F32 scales (D4); Q4_0 uses FP16 scale/original-sum (DS4).
+                # F32 scales (D4); Q4_0 uses FP16 scale and d*sum(q) (DS4).
                 inverse = np.divide(127, maximum, out=np.zeros_like(maximum), where=maximum != 0)
                 scaled = blocks * inverse[:, None]
                 magnitude = np.abs(scaled)
@@ -215,6 +216,7 @@ class Reference:
                 integral = np.floor(magnitude)
                 # Adding 0.5 in F32 can round a value just BELOW a tie upward.
                 quant = np.copysign(integral + (magnitude - integral >= 0.5), scaled)
+            unrounded_scale = scale
             if not (mmq and kind == 8):
                 scale = scale.astype(np.float16).astype(np.float32)
             weight_scale, codes = self.quantized[name]
@@ -224,11 +226,11 @@ class Reference:
                 codes = codes[expert * rows:(expert + 1) * rows]
             if kind == 2 and self.backend == "cuda" and not mmq:
                 # Q4_0 stores unsigned nibbles. CUDA subtracts their zero point
-                # using Q8_1's FP16 sum of ORIGINAL activations, not sum(q)*d.
-                # These differ even when no quantization tie is involved.
+                # using Q8_1's FP16 sum, which ggml 1.0 forms from the quantized
+                # values with the unrounded F32 scale, d*sum(q), not sum(x).
                 dot = np.einsum("obd,bd->ob", codes + 8, quant)
-                original_sum = blocks.sum(axis=-1).astype(np.float16).astype(np.float32)
-                return (weight_scale * (dot * scale - 8 * original_sum)).sum(axis=-1)
+                quant_sum = (unrounded_scale * quant.sum(axis=-1)).astype(np.float16).astype(np.float32)
+                return (weight_scale * (dot * scale - 8 * quant_sum)).sum(axis=-1)
             dot = np.einsum("obd,bd->ob", codes, quant)
             return (weight_scale * scale * dot).sum(axis=-1)
         return (self.w[name] if expert is None else self.w[name][expert]) @ x

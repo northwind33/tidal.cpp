@@ -31,7 +31,7 @@ else()
     include(FetchContent)
     FetchContent_Declare(ggml
         GIT_REPOSITORY https://github.com/ggml-org/ggml.git
-        GIT_TAG facdc44a67da17df4433adcc468b424f48e9ded2)
+        GIT_TAG 417a024b4fb6bc3116d41af7c067166a039bdf12) # v1.0.0
     FetchContent_MakeAvailable(ggml)
     set(TIDAL_GGML_BUILD_SOURCE "${ggml_SOURCE_DIR}")
 endif()

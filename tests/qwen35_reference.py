@@ -77,8 +77,8 @@ class Qwen35Reference:
                 if kind == 30: x = bf16(x)
                 else: weight, x = (v.astype(np.float16).astype(np.float32) for v in (weight, x))
             return weight @ x
+        # CPU rounds activations to BF16 for BF16 weights; F16 weights keep F32 (ggml 1.0).
         if kind == 30 and self.backend == "cpu": x = bf16(x)
-        if kind == 1 and self.backend == "cpu": x = x.astype(np.float16).astype(np.float32)
         if kind == 8:
             columns = self.prefill_columns
             if name in ("output.weight", "token_embd.weight"):
