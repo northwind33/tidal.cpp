@@ -141,8 +141,12 @@ Prompt Runtime::expand(const std::vector<std::vector<int32_t>> & segments,
         if (i == images.size()) break;
         const auto & image = images[i];
         int count = 0;
-        try { count = engine_->image_tokens(image->width, image->height); }
-        catch (const std::invalid_argument & e) { throw invalid_request(std::string("Invalid image: ") + e.what()); }
+        {
+            std::lock_guard lock(mutex_);
+            if (stopping_ || !engine_) throw ApiError(503, "unavailable_error", "Server is shutting down");
+            try { count = engine_->image_tokens(image->width, image->height); }
+            catch (const std::invalid_argument & e) { throw invalid_request(std::string("Invalid image: ") + e.what()); }
+        }
         prompt.images.push_back({int(prompt.tokens.size()), image, nullptr});
         prompt.tokens.insert(prompt.tokens.end(), size_t(count), image_pad_);
     }

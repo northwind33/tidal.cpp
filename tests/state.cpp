@@ -2,22 +2,32 @@
 #include "backend.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <iostream>
 #include <stdexcept>
 #include <string>
 
 namespace {
-void equal(const tidal::Step & a, const tidal::Step & b) {
-    if (a.position != b.position || a.logits != b.logits || a.selections.size() != b.selections.size())
+void equal(const tidal::Step & a, const tidal::Step & b, float tolerance = 0) {
+    if (a.position != b.position || a.logits.size() != b.logits.size() || a.selections.size() != b.selections.size())
         throw std::runtime_error("Sequence replay differs");
+    if (tolerance == 0) {
+        if (a.logits != b.logits) throw std::runtime_error("Sequence replay differs");
+    } else {
+        for (size_t i = 0; i < a.logits.size(); ++i) {
+            const float diff = std::abs(a.logits[i] - b.logits[i]);
+            if (!std::isfinite(diff) || diff > tolerance * std::max(1.0f, std::abs(a.logits[i])))
+                throw std::runtime_error("Sequence replay differs");
+        }
+    }
     for (size_t i = 0; i < a.selections.size(); ++i)
         if (a.selections[i].layer != b.selections[i].layer || a.selections[i].tokens != b.selections[i].tokens)
             throw std::runtime_error("QSA replay differs");
 }
 void require(bool value, const char * error) { if (!value) throw std::runtime_error(error); }
-void equal_steps(const std::vector<tidal::Step> & a, const std::vector<tidal::Step> & b) {
+void equal_steps(const std::vector<tidal::Step> & a, const std::vector<tidal::Step> & b, float tolerance = 0) {
     require(a.size() == b.size(), "Prompt cache evaluated a different number of positions");
-    for (size_t i = 0; i < a.size(); ++i) equal(a[i], b[i]);
+    for (size_t i = 0; i < a.size(); ++i) equal(a[i], b[i], tolerance);
 }
 std::vector<int32_t> join(std::vector<int32_t> a, const std::vector<int32_t> & b) {
     a.insert(a.end(), b.begin(), b.end()); return a;
@@ -45,8 +55,13 @@ void prompt_cache(const char * model, tidal::Options options) {
     const auto extended = cached.prefill_cached(join(join(prompt, generated), extra));
     require(cached.statistics().prompt_cache_reused_tokens == prompt.size() + generated.size() &&
             !cached.statistics().prompt_cache_restores, "Extension did not reuse the consumed sequence");
+    // Under ggml 1.0 CUDA fusion checks buffer overlap in each engine's
+    // gallocr, so two engines with different peak batch sizes may fuse vs not
+    // fuse a subgraph and differ by ~1 ULP (FMA vs mul+add, up to ~3e-5 after
+    // BF16 KV rounding boundaries).
+    const float tol = options.backend == "cpu" ? 0.0f : 1e-4f;
     fresh.prefill(prompt); for (auto t : generated) fresh.decode(t);
-    equal_steps(fresh.prefill(extra), extended);
+    equal_steps(fresh.prefill(extra), extended, tol);
     require(cached.tokens() == join(join(prompt, generated), extra), "Consumed token sequence");
     // Divergence after the prompt: roll back to the prompt-end snapshot.
     for (int i = 0; i < 6; ++i) other.push_back((generated[0] + 1 + i) % c.vocab);
@@ -54,7 +69,7 @@ void prompt_cache(const char * model, tidal::Options options) {
     require(cached.statistics().prompt_cache_restores == 1 &&
             cached.statistics().prompt_cache_reused_tokens == 2 * prompt.size() + generated.size(), "Rollback reuse");
     fresh.reset(); fresh.prefill(prompt);
-    equal_steps(fresh.prefill(other), diverged);
+    equal_steps(fresh.prefill(other), diverged, tol);
     require(cached.sample() == fresh.sample(), "Rollback changed sampling");
     // Regeneration of a prompt that ends at a snapshot evaluates nothing.
     cached.decode(3); cached.decode(4);
@@ -66,7 +81,7 @@ void prompt_cache(const char * model, tidal::Options options) {
     const std::vector<int32_t> early = join({prompt.begin(), prompt.begin() + length / 2}, extra);
     const auto restarted = cached.prefill_cached(early);
     fresh.reset();
-    equal_steps(fresh.prefill(early), restarted);
+    equal_steps(fresh.prefill(early), restarted, tol);
     require(cached.sample() == fresh.sample() && cached.tokens() == early, "Restart from an empty sequence");
     // Compact (logit-free) requests keep their logits on the device for sample().
     cached.decode(5);
@@ -90,7 +105,7 @@ void prompt_cache(const char * model, tidal::Options options) {
     fresh.reset();
     auto expected = fresh.prefill(head);
     expected = join_steps(std::move(expected), fresh.prefill(rest));
-    equal_steps(expected, split);
+    equal_steps(expected, split, tol);
     using Snapshots = std::vector<std::pair<int, bool>>;
     require(pinned.checkpoints() == Snapshots({{stop, true}, {int(prompt.size()), true}}), "Pinned snapshot positions");
     require(pinned.statistics().prompt_cache_pinned == 2, "Pinned snapshot count");
@@ -99,7 +114,7 @@ void prompt_cache(const char * model, tidal::Options options) {
     const auto restored = pinned.prefill_cached(branch, {}, true, {});
     require(pinned.statistics().prompt_cache_reused_tokens == uint64_t(stop), "Divergence after a pin did not restore it");
     fresh.reset(); fresh.prefill(head);
-    equal_steps(fresh.prefill(other), restored);
+    equal_steps(fresh.prefill(other), restored, tol);
     require(pinned.sample() == fresh.sample(), "Pin restore changed sampling");
     require(pinned.checkpoints() == Snapshots({{stop, true}, {int(branch.size()), false}}), "Snapshots after a pin restore");
     // A prompt that is already resident pins its end without evaluating anything.

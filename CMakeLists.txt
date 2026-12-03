@@ -231,6 +231,7 @@ if(BUILD_TESTING)
                 # Vulkan runtime checks need a Vulkan device; they carry the label
                 # "vulkan" (ctest -L vulkan runs them, -LE vulkan skips them).
                 foreach(check IN ITEMS reference:test_reference.py:300 prefill:test_prefill.py:600
+                        session-cache:test_session_cache.py:600
                         residency:test_residency.py:180 sampling:test_sampling.py:300 qwen35:test_qwen35.py:300
                         moe:test_moe.py:300 quantization:test_quant.py:900 gpu-kv:test_gpu_kv.py:900
                         speculative:test_speculative.py:600 benchmark:test_benchmark.py:300)

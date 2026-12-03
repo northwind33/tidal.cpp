@@ -588,7 +588,7 @@ void CacheStore::release(const StoreMatch & match) {
         auto * entry = get(key);
         if (!entry) return;
         --entry->pins;
-        entry->staged.clear();
+        if (!entry->pins) entry->staged.clear();
         if (!entry->held() && deletable(*entry)) erase(*entry);
     };
     unpin(match.snapshot.key);
@@ -673,10 +673,10 @@ void CacheStore::read_loop() {
         const auto key = read_queue_.front();
         read_queue_.pop_front();
         Entry * entry = get(key);
-        if (!entry || !entry->ram.empty() || !entry->staged.empty() || entry->reading || !entry->disk) continue;
+        if (!entry || !entry->pins || !entry->ram.empty() || !entry->staged.empty() || entry->reading || !entry->disk) continue;
         try {
             auto parts = read(lock, *entry);
-            if (!promote(*entry, parts)) entry->staged = std::move(parts);
+            if (!promote(*entry, parts) && entry->pins > 0) entry->staged = std::move(parts);
         } catch (const std::exception &) {} // load() reports the failure.
         changed_.notify_all();
     }

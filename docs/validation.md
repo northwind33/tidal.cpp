@@ -76,7 +76,8 @@ Absolute and relative tolerances used by `assert_allclose` are:
 | F32 | 2e-4 | 8e-4 |
 | F16 | 3e-3 | 1e-3 |
 | BF16 | 0.012 | 8e-4 |
-| Q8_0 / Q4_0 | 0.025 | 0.025 |
+| Q8_0 | 0.025 | 0.025 |
+| Q4_0 | 0.025 | 0.05 |
 
 Every token additionally requires normalized vocabulary RMS error below 2.5%.
 F32 reductions can cross BF16 cache rounding boundaries even with F32 matrix
@@ -140,9 +141,12 @@ Exact transfer accounting ensures routing does not introduce host round-trips.
 - Q4/Q8 dot products accumulate integer products within blocks before applying
   scales. Dequantizing both operands before a floating-point matrix product
   changes reduction rounding and can alter subsequent activation quantization.
-- CUDA Q8_1 uses half-away-from-zero rounding and stores the original activation
-  sum in FP16. Q4_0's unsigned-nibble correction uses that sum. CPU Q8_0 uses no
-  such sum; the AVX2 path rounds to nearest-even.
+- CUDA Q8_1 uses half-away-from-zero rounding and, since ggml 1.0, stores the
+  quantized sum `d * sum(q)` rounded to FP16 rather than the unquantized
+  activation sum. Q4_0's unsigned-nibble correction uses that sum, so small
+  activation-rounding boundary shifts amplify further across synthetic layers
+  (hence CUDA Q4_0's 0.05 trajectory bound while isolated matvecs remain within
+  2e-5). CPU Q8_0 uses no such sum; the AVX2 path rounds to nearest-even.
 - ggml's CUDA fast-math build turns Q8_1 division into reciprocal multiplication.
   The oracle follows that operation order; the hardware's approximate reciprocal
   is not promised bit-identical to NumPy at every quantization boundary.

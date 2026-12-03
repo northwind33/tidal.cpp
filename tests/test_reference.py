@@ -325,6 +325,19 @@ def check_ple_rejections(root, bins, backend):
     print("Malformed PLE metadata, missing tensors and generator arguments rejected", flush=True)
 
 
+def check_non_multiple_context(root, bins, backend):
+    # Context not divisible by block_size (17 % 4 == 1): the last token must not
+    # write out of bounds of s.index_cache in reusable decode segments.
+    model, trace = root / "ctx17.gguf", root / "ctx17.json"
+    run(bins / "tidal-dummy", "--output", model, "--type", "f32", "--context", 17)
+    prompt = PROMPT[:16]
+    run(bins / "tidal-cli", "--model", model, "--backend", backend,
+        "--tokens", ",".join(map(str, prompt)), "--steps", 1, "--json", trace)
+    result, reference = json.loads(trace.read_text()), Reference(model, backend)
+    check_trace(result, reference, TOLERANCES[backend]["f32"], "context-17", prompt)
+    print("non-multiple context (17 % 4 == 1): oracle logits and QSA passed", flush=True)
+
+
 def check_rejections(root, bins, backend):
     cli, model = bins / "tidal-cli", root / "invalid-input.gguf"
     run(bins / "tidal-dummy", "--output", model, "--type", "f32", "--context", 32)
@@ -370,6 +383,7 @@ def main():
                   for kind in dict.fromkeys(args.formats) if kind in ("q4_0", "q8_0")]
         cases += [("multi", lambda: check_multi(root, args.bin_dir, args.backend)),
                   ("wide-heads", lambda: check_wide_heads(root, args.bin_dir, args.backend)),
+                  ("non-multiple-context", lambda: check_non_multiple_context(root, args.bin_dir, args.backend)),
                   ("ple-rejections", lambda: check_ple_rejections(root, args.bin_dir, args.backend)),
                   ("rejections", lambda: check_rejections(root, args.bin_dir, args.backend))]
         for name, check in cases:

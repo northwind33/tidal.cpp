@@ -452,6 +452,7 @@ ImageEmbedding VisionEncoder::encode(const Image & image, Statistics & stats, Pr
                 scores = ggml_soft_max_ext(g, scores, nullptr, scale, 0);
                 auto * vt = ggml_cont(g, ggml_permute(g, view(2), 1, 2, 0, 3));
                 auto * out = ggml_mul_mat(g, vt, scores);
+                ggml_prec_set_acc(out, GGML_PREC_F32);
                 attended = ggml_cont_2d(g, ggml_permute(g, out, 0, 2, 1, 3), c.hidden, n);
             }
             x = ggml_add(g, x, mm(p + "attn_out", attended));

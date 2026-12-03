@@ -62,6 +62,7 @@ std::vector<uint8_t> inflate_zlib(const uint8_t * data, size_t size, size_t expe
     BitReader in{data + 2, size - 2};
     std::vector<uint8_t> out;
     out.reserve(expected);
+    const size_t limit = expected + (1u << 20);
     static const uint16_t length_base[] = {3,4,5,6,7,8,9,10,11,13,15,17,19,23,27,31,35,43,51,59,67,83,99,115,131,163,195,227,258};
     static const uint8_t length_extra[] = {0,0,0,0,0,0,0,0,1,1,1,1,2,2,2,2,3,3,3,3,4,4,4,4,5,5,5,5,0};
     static const uint16_t dist_base[] = {1,2,3,4,5,7,9,13,17,25,33,49,65,97,129,193,257,385,513,769,1025,1537,2049,3073,
@@ -86,6 +87,7 @@ std::vector<uint8_t> inflate_zlib(const uint8_t * data, size_t size, size_t expe
             const int len = in.data[in.pos] | (in.data[in.pos + 1] << 8), nlen = in.data[in.pos + 2] | (in.data[in.pos + 3] << 8);
             in.pos += 4;
             if ((len ^ 0xffff) != nlen || in.pos + size_t(len) > in.size) fail("invalid stored block");
+            if (size_t(len) > limit - out.size()) fail("decompressed data exceeds the image size");
             out.insert(out.end(), in.data + in.pos, in.data + in.pos + len);
             in.pos += size_t(len);
             continue;
@@ -115,7 +117,11 @@ std::vector<uint8_t> inflate_zlib(const uint8_t * data, size_t size, size_t expe
         }
         for (;;) {
             const int sym = lit->decode(in);
-            if (sym < 256) { out.push_back(uint8_t(sym)); continue; }
+            if (sym < 256) {
+                if (out.size() >= limit) fail("decompressed data exceeds the image size");
+                out.push_back(uint8_t(sym));
+                continue;
+            }
             if (sym == 256) break;
             if (sym > 285) fail("invalid length symbol");
             const int length = length_base[sym - 257] + int(in.take(length_extra[sym - 257]));
@@ -123,9 +129,9 @@ std::vector<uint8_t> inflate_zlib(const uint8_t * data, size_t size, size_t expe
             if (dsym > 29) fail("invalid distance symbol");
             const size_t distance = dist_base[dsym] + in.take(dist_extra[dsym]);
             if (distance > out.size()) fail("distance beyond output");
+            if (size_t(length) > limit - out.size()) fail("decompressed data exceeds the image size");
             const size_t from = out.size() - distance;
             for (int i = 0; i < length; ++i) out.push_back(out[from + size_t(i)]);
-            if (out.size() > expected + (1u << 20)) fail("decompressed data exceeds the image size");
         }
     }
     return out;
@@ -141,7 +147,7 @@ Image decode_png(const uint8_t * data, size_t size) {
     std::vector<uint8_t> idat, palette, trns;
     bool header = false, end = false;
     while (!end) {
-        if (pos + 8 > size) fail("truncated PNG chunk");
+        if (size < pos || size - pos < 12) fail("truncated PNG chunk");
         const uint32_t length = be32(data + pos);
         const std::string type(reinterpret_cast<const char *>(data + pos + 4), 4);
         if (length > size - pos - 12) fail("truncated PNG chunk");
@@ -327,6 +333,7 @@ struct Jpeg {
                 }
             t.present = true;
         }
+        if (pos > end) fail("truncated JPEG Huffman table");
     }
     void parse_quant(int length) {
         const size_t end = pos + size_t(length);
@@ -337,6 +344,7 @@ struct Jpeg {
             if (id > 3 || precision > 1) fail("invalid quantization table");
             for (int i = 0; i < 64; ++i) quant[size_t(id)][zigzag[i]] = uint16_t(precision ? word() : byte());
         }
+        if (pos > end) fail("truncated JPEG quantization table");
     }
     void parse_frame() {
         if (byte() != 8) fail("only 8-bit JPEG samples are supported");
@@ -367,6 +375,7 @@ struct Jpeg {
         const uint8_t * z = zigzag();
         if (!progressive) {
             const int t = decode(dc[c.td]);
+            if (t > 15) fail("invalid JPEG DC category");
             const int diff = t ? extend(get_bits(t), t) : 0;
             c.dc_pred += diff; block[0] = int16_t(c.dc_pred);
             for (int k = 1; k < 64;) {
@@ -381,6 +390,7 @@ struct Jpeg {
         if (ss == 0) { // DC scan
             if (!ah) {
                 const int t = decode(dc[c.td]);
+                if (t > 15) fail("invalid JPEG DC category");
                 const int diff = t ? extend(get_bits(t), t) : 0;
                 c.dc_pred += diff; block[0] = int16_t(c.dc_pred * (1 << al));
             } else if (get_bit()) block[0] = int16_t(block[0] | (1 << al));
@@ -401,7 +411,7 @@ struct Jpeg {
             return;
         }
         // AC refinement (successive approximation of earlier coefficients).
-        const int p1 = 1 << al, m1 = -1 << al;
+        const int p1 = 1 << al, m1 = -(1 << al);
         const auto refine = [&](int16_t & coef) {
             if (get_bit() && !(coef & p1)) coef = int16_t(coef >= 0 ? coef + p1 : coef + m1);
         };
@@ -436,7 +446,7 @@ struct Jpeg {
             scan.push_back(&*it);
         }
         const int ss = byte(), se = byte(), a = byte(), ah = a >> 4, al = a & 15;
-        if (progressive ? (ss > se || se > 63 || (ss == 0 && se != 0) || (ss > 0 && count != 1)) : (ss != 0 || se != 63))
+        if (ah > 13 || al > 13 || (progressive ? (ss > se || se > 63 || (ss == 0 && se != 0) || (ss > 0 && count != 1)) : (ss != 0 || se != 63)))
             fail("invalid JPEG spectral selection");
         reset_entropy();
         int until_restart = restart;
@@ -475,14 +485,13 @@ struct Jpeg {
     }
     // Separable float IDCT of one dequantized block, level-shifted and clamped.
     static void idct(const float * in, uint8_t * out, int stride) {
-        static float table[8][8];
-        static bool ready = false;
-        if (!ready) {
+        static const std::array<std::array<float, 8>, 8> table = [] {
+            std::array<std::array<float, 8>, 8> t{};
             for (int x = 0; x < 8; ++x)
                 for (int u = 0; u < 8; ++u)
-                    table[x][u] = float((u ? 1.0 : std::sqrt(0.5)) * std::cos((2 * x + 1) * u * M_PI / 16) / 2);
-            ready = true;
-        }
+                    t[size_t(x)][size_t(u)] = float((u ? 1.0 : std::sqrt(0.5)) * std::cos((2 * x + 1) * u * M_PI / 16) / 2);
+            return t;
+        }();
         float tmp[64];
         for (int y = 0; y < 8; ++y)
             for (int x = 0; x < 8; ++x) {
@@ -583,8 +592,8 @@ struct Jpeg {
             if (length < 0 || pos + size_t(length) > size) fail("truncated JPEG segment");
             const size_t next = pos + size_t(length);
             switch (marker) {
-                case 0xc0: case 0xc1: frame = true; parse_frame(); break;
-                case 0xc2: frame = true; progressive = true; parse_frame(); break;
+                case 0xc0: case 0xc1: if (frame) fail("duplicate JPEG frame"); frame = true; parse_frame(); break;
+                case 0xc2: if (frame) fail("duplicate JPEG frame"); frame = true; progressive = true; parse_frame(); break;
                 case 0xc4: parse_huffman(length); break;
                 case 0xdb: parse_quant(length); break;
                 case 0xdd: restart = word(); break;
@@ -621,7 +630,8 @@ Image decode_bmp(const uint8_t * data, size_t size) {
     if (bpp != 8 && bpp != 24 && bpp != 32) fail("BMP must have 8, 24 or 32 bits per pixel");
     uint32_t masks[4] = {0x00ff0000, 0x0000ff00, 0x000000ff, 0};
     if (compression == 3) {
-        if (size < 14 + 40 + 12) fail("truncated BMP masks");
+        const size_t need = header >= 56 ? 14 + 40 + 16 : 14 + 40 + 12;
+        if (size < need) fail("truncated BMP masks");
         for (int i = 0; i < 3; ++i) masks[i] = le32(data + 54 + 4 * i);
         if (header >= 56) masks[3] = le32(data + 54 + 12);
     } else if (bpp == 32 && header >= 56) masks[3] = 0;
@@ -631,8 +641,8 @@ Image decode_bmp(const uint8_t * data, size_t size) {
     if (bpp == 8) {
         uint32_t colors = le32(data + 46);
         if (!colors) colors = 256;
-        const size_t start = 14 + header;
-        if (start + size_t(colors) * 4 > offset) fail("invalid BMP palette");
+        const size_t start = 14 + size_t(header);
+        if (start > offset || size_t(colors) * 4 > offset - start) fail("invalid BMP palette");
         palette.assign(data + start, data + start + colors * 4);
     }
     const auto channel = [](uint32_t value, uint32_t mask) {

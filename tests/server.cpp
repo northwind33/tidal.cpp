@@ -401,6 +401,21 @@ static void test_cache() {
         u = ledger.account(plan("y", {}, {}, true), hashes, all, t0 + std::chrono::hours(11) + seconds(1803));
         require(u.read == 0 && u.written_total() == 0, "openai: no breakpoints, no caching");
     }
+    // Adjacent image spans without precomputed embeddings must not bleed into
+    // each other or depend on input order.
+    {
+        auto img_a = std::make_shared<tidal::Image>();
+        img_a->width = 1; img_a->height = 1; img_a->rgb = {10, 20, 30};
+        auto img_b = std::make_shared<tidal::Image>();
+        img_b->width = 1; img_b->height = 1; img_b->rgb = {40, 50, 60};
+        const std::vector<int32_t> img_tokens{1, 99, 99, 99, 99, 2};
+        const tidal::ImageSpan span_a{1, img_a, nullptr}, span_b{3, img_b, nullptr};
+        const auto ordered = prefix_hashes(img_tokens, {span_a, span_b});
+        const auto reversed = prefix_hashes(img_tokens, {span_b, span_a});
+        require(ordered == reversed, "adjacent image spans must be order-independent");
+        const auto same_a = prefix_hashes(img_tokens, {span_a, {3, img_a, nullptr}});
+        require(ordered[3] == same_a[3] && ordered[4] != same_a[4], "second adjacent image span must keep its own hash");
+    }
     // Positions to pin: most recently used first, distinct.
     {
         CacheLedger ledger;

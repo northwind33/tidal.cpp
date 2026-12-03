@@ -413,7 +413,7 @@ struct Engine::Impl {
                 if (c.architecture == Architecture::Qwen4Exp) {
                     s.raw_index = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, c.index_dim, c.block_size);
                     s.index_cache = ggml_new_tensor_2d(ctx, GGML_TYPE_BF16, c.index_dim,
-                                                  std::max(1, c.context / c.block_size));
+                                                  (c.context + c.block_size - 1) / c.block_size);
                     s.inject = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, c.branches);
                 }
                 s.gate = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, c.q_heads * c.head_dim);
@@ -448,7 +448,7 @@ struct Engine::Impl {
                     std::to_string(bytes) + ", available " + std::to_string(free) +
                     "; reduce --context or choose --kv-placement cpu; no automatic CPU fallback");
         }
-        if (c.architecture == Architecture::Qwen4Exp && c.branches > 1) {
+        if (c.architecture == Architecture::Qwen4Exp && c.branches > 1 && (c.branches & (c.branches - 1)) == 0) {
             std::vector<std::string> names{"head.norm"};
             for (int l = 0; l < c.layers; ++l)
                 for (const char * part : {"hc_attn", "hc_ffn"}) names.push_back("blk." + std::to_string(l) + "." + part + ".norm");
@@ -806,7 +806,7 @@ struct Engine::Impl {
         for (int i = 1; i < c.experts_used; ++i)
             result = ggml_add(g.c(), result, ggml_view_1d(g.c(), weighted, c.hidden, size_t(i) * weighted->nb[1]));
         if (c.shared_ffn) {
-            auto * shared = ggml_mul(g.c(), ggml_silu(g.c(), mm(g, p + "shared.gate", x)), mm(g, p + "shared.up", x));
+            auto * shared = ggml_swiglu_split(g.c(), mm(g, p + "shared.gate", x), mm(g, p + "shared.up", x));
             shared = mm(g, p + "shared.down", shared);
             auto * gate = ggml_sigmoid(g.c(), mm(g, p + "shared_gate", x));
             result = ggml_add(g.c(), result, ggml_mul(g.c(), shared, gate));
@@ -1176,7 +1176,7 @@ struct Engine::Impl {
             result = ggml_add(g.c(), result, ggml_view_2d(g.c(), weighted, c.hidden, count,
                                                        weighted->nb[2], size_t(i) * weighted->nb[1]));
         if (c.shared_ffn) {
-            auto * shared = ggml_mul(g.c(), ggml_silu(g.c(), mm(g, p + "shared.gate", x)), mm(g, p + "shared.up", x));
+            auto * shared = ggml_swiglu_split(g.c(), mm(g, p + "shared.gate", x), mm(g, p + "shared.up", x));
             shared = mm(g, p + "shared.down", shared);
             auto * gate = ggml_sigmoid(g.c(), mm(g, p + "shared_gate", x));
             result = ggml_add(g.c(), result, ggml_mul(g.c(), shared, gate));
@@ -1191,13 +1191,13 @@ struct Engine::Impl {
         if (c.architecture == Architecture::Qwen35) {
             auto * flat = ggml_reshape_2d(g.c(), h, c.hidden, count);
             auto * x = norm(g, flat, p + "ffn_norm");
-            auto * active = ggml_mul(g.c(), ggml_silu(g.c(), mm(g, p + "ffn.gate", x)), mm(g, p + "ffn.up", x));
+            auto * active = ggml_swiglu_split(g.c(), mm(g, p + "ffn.gate", x), mm(g, p + "ffn.up", x));
             return ggml_add(g.c(), flat, mm(g, p + "ffn.down", active));
         }
         auto mixed = batch_mix(g, h, p + "hc_ffn");
         auto * output = c.experts ? batch_moe(g, mixed.value, p + "ffn.") :
-            mm(g, p + "ffn.down", ggml_mul(g.c(), ggml_silu(g.c(), mm(g, p + "ffn.gate", mixed.value)),
-                                         mm(g, p + "ffn.up", mixed.value)));
+            mm(g, p + "ffn.down", ggml_swiglu_split(g.c(), mm(g, p + "ffn.gate", mixed.value),
+                                                    mm(g, p + "ffn.up", mixed.value)));
         return batch_combine(g, h, output, mixed.inject);
     }
     void batch_ffn(ggml_tensor * batch, int layer) {
@@ -1601,12 +1601,12 @@ struct Engine::Impl {
     // predict token i+2. Appends MTP KV rows [first, first + m) and returns the
     // block's normed output [hidden, m]; `rows` are main-model final hidden
     // states (normalized here) unless `normalized` (a previous MTP output).
-    ggml_tensor * build_mtp(Graph & g, ggml_tensor * rows, ggml_tensor * next, int first, bool normalized) {
+    ggml_tensor * build_mtp(Graph & g, ggml_tensor * rows, ggml_tensor * next_emb, int first, bool normalized) {
         const int m = int(rows->ne[1]);
         const auto p = "blk." + std::to_string(c.layers) + ".";
         const int qwidth = c.q_heads * c.head_dim;
         auto * h = normalized ? rows : norm(g, rows, "output_norm.weight");
-        auto * e = norm(g, ggml_reshape_2d(g.c(), ggml_get_rows(g.c(), weight("token_embd.weight"), next), c.hidden, m), "mtp.enorm");
+        auto * e = norm(g, ggml_reshape_2d(g.c(), next_emb, c.hidden, m), "mtp.enorm");
         auto * x = mm(g, "mtp.eh_proj", ggml_concat(g.c(), e, norm(g, h, "mtp.hnorm"), 0));
         auto * a = norm(g, x, p + "attn_norm");
         auto * qg = mm(g, p + "attn.qg", a);
@@ -1642,8 +1642,7 @@ struct Engine::Impl {
         ggml_tensor * input = n > 1 ? ggml_view_2d(g.c(), h, c.hidden, n - 1, h->nb[1], 0) : nullptr;
         if (backlog) input = input ? ggml_concat(g.c(), ggml_reshape_2d(g.c(), mtp_backlog, c.hidden, 1), input, 1)
                                    : ggml_reshape_2d(g.c(), mtp_backlog, c.hidden, 1);
-        std::vector<int32_t> next(tokens.begin() + (backlog ? 0 : 1), tokens.end());
-        g.add(build_mtp(g, input, g.integers(next), mtp_next, false));
+        g.add(build_mtp(g, input, embed(g, tokens, backlog ? 0 : 1, rows), mtp_next, false));
         return rows;
     }
     // An MTP row of position - 1 drafted with a different next token is redone.
@@ -1658,7 +1657,11 @@ struct Engine::Impl {
         const int p = position - 1;
         Graph g(backend.get(), stats, true, profiler, "mtp.catch_up", p, c.layers, nullptr, decode_allocator_get(0), 4096);
         const bool row = mtp_next == p - 1;
-        if (row) g.add(build_mtp(g, ggml_reshape_2d(g.c(), mtp_backlog, c.hidden, 1), g.integers({token}), p - 1, false));
+        if (row) {
+            auto * next_emb = injected_row ? g.floats({injected_row, injected_row + c.hidden})
+                                           : ggml_get_rows(g.c(), weight("token_embd.weight"), g.integers({token}));
+            g.add(build_mtp(g, ggml_reshape_2d(g.c(), mtp_backlog, c.hidden, 1), next_emb, p - 1, false));
+        }
         g.add(ggml_cpy(g.c(), ggml_reshape_1d(g.c(), hidden, c.hidden), mtp_backlog));
         g.run();
         mtp_state.device_kv_size = p; mtp_next = p; mtp_drafted_for = -1;
@@ -1680,7 +1683,8 @@ struct Engine::Impl {
             for (int i = 0; i < count; ++i) {
                 // Steps after the first feed the block its own output and greedy draft;
                 // their KV rows (positions >= position) are speculative and dropped.
-                rows = build_mtp(g, rows, next, position - 1 + i, i > 0);
+                auto * next_emb = ggml_get_rows(g.c(), weight("token_embd.weight"), next);
+                rows = build_mtp(g, rows, next_emb, position - 1 + i, i > 0);
                 next = ggml_argmax(g.c(), mm(g, "output.weight", rows));
                 ids = ids ? ggml_concat(g.c(), ids, next, 0) : next;
             }
@@ -2058,16 +2062,14 @@ struct Engine::Impl {
                    options.prefill_chunk_tokens, [&](int first, int n) {
                 auto g = graph("prefill.mtp", c.layers, first);
                 ggml_tensor * input = nullptr;
-                std::vector<int32_t> next;
                 int r = first;
-                if (backlog && r == 0) { input = ggml_reshape_2d(g.c(), mtp_backlog, c.hidden, 1); next.push_back(tokens[0]); ++r; }
+                if (backlog && r == 0) { input = ggml_reshape_2d(g.c(), mtp_backlog, c.hidden, 1); ++r; }
                 const int b0 = r - int(backlog), bn = first + n - r;
                 if (bn > 0) {
                     auto * part = ggml_reshape_2d(g.c(), token_range(g.c(), batch, b0, bn), c.hidden, bn);
                     input = input ? ggml_concat(g.c(), input, part, 1) : part;
-                    for (int i = 0; i < bn; ++i) next.push_back(tokens[b0 + i + 1]);
                 }
-                g.add(build_mtp(g, input, g.integers(next), mtp_next, false));
+                g.add(build_mtp(g, input, embed(g, tokens, first + (backlog ? 0 : 1), n), mtp_next, false));
                 g.run();
             }, [&](int, int n) { mtp_next += n; mtp_state.device_kv_size = mtp_next; });
         auto g = graph("prefill.mtp", c.layers, count - 1);

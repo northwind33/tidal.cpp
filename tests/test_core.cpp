@@ -204,6 +204,67 @@ int main() {
                 pool.run(tasks, [&](int i) { hits[i].fetch_add(1); });
                 for (int i = 0; i < tasks; ++i) require(hits[i].load() == 1, "Worker pool lost or repeated a task");
             }
+            // Worker exceptions must propagate cleanly without terminating or wedging the pool.
+            bool caught = false;
+            try {
+                pool.run(8, [](int i) { if (i == 3) throw std::runtime_error("boom"); });
+            } catch (const std::runtime_error & e) {
+                caught = std::string(e.what()) == "boom";
+            }
+            require(caught, "Worker pool did not propagate worker exception");
+            std::atomic<int> after{0};
+            pool.run(8, [&](int) { after.fetch_add(1); });
+            require(after.load() == 8, "Worker pool unusable after exception");
+        }
+        {
+            // NaN scores must propagate to NaN attention output in both AVX2 and scalar paths.
+            for (int dim : {2, 64}) {
+                const int heads = 4, kv = 2, tokens = 16;
+                tidal::SparseAttention sa(heads, kv, dim, tokens, 2);
+                for (int t = 0; t < tokens; ++t) {
+                    std::vector<float> k(size_t(kv) * dim, 0.25f), v(size_t(kv) * dim, 1.0f);
+                    if (t == 0) k[0] = std::nanf("");
+                    sa.append(k, v);
+                }
+                std::vector<float> q(size_t(heads) * dim, 0.5f);
+                std::vector<int32_t> all(tokens);
+                std::iota(all.begin(), all.end(), 0);
+                const auto out = sa.attend(q, all);
+                require(std::isnan(out[0]), "SparseAttention::attend swallowed NaN");
+                std::vector<float> qs(4 * size_t(heads) * dim, 0.5f);
+                std::vector<std::vector<int32_t>> sels(4, all);
+                const auto bout = sa.attend_batch(qs, sels);
+                require(std::isnan(bout[0]), "SparseAttention::attend_batch swallowed NaN");
+            }
+        }
+        {
+            // Malformed image bounds checks (PNG underflow, BMP mask/palette OOB, duplicate JPEG SOF).
+            const std::string png_sig("\x89PNG\r\n\x1a\n", 8);
+            for (size_t extra : {8u, 9u, 10u, 11u}) {
+                std::string bad_png = png_sig + std::string(extra, '\0');
+                rejects([&] { tidal::decode_image(bad_png); });
+            }
+            // BMP with compression=3, header=56, size=66 (missing 4-byte alpha mask at offset 66..69).
+            std::string bad_bmp(66, '\0');
+            bad_bmp[0] = 'B'; bad_bmp[1] = 'M';
+            bad_bmp[10] = 66; // pixel offset
+            bad_bmp[14] = 56; // BITMAPV3INFOHEADER
+            bad_bmp[18] = 1;  // width = 1
+            bad_bmp[22] = 1;  // height = 1
+            bad_bmp[28] = 32; // bpp = 32
+            bad_bmp[30] = 3;  // BI_BITFIELDS
+            rejects([&] { tidal::decode_image(bad_bmp); });
+            // BMP 8-bpp with header = 0xFFFFFFF2 (uint32 wraparound check).
+            std::string bad_bmp_pal(64, '\0');
+            bad_bmp_pal[0] = 'B'; bad_bmp_pal[1] = 'M';
+            bad_bmp_pal[10] = 60;
+            bad_bmp_pal[14] = char(0xf2); bad_bmp_pal[15] = char(0xff); bad_bmp_pal[16] = char(0xff); bad_bmp_pal[17] = char(0xff);
+            bad_bmp_pal[18] = 1; bad_bmp_pal[22] = 1; bad_bmp_pal[28] = 8;
+            rejects([&] { tidal::decode_image(bad_bmp_pal); });
+            // JPEG with duplicate SOF0 frame marker.
+            const std::string sof0("\xff\xc0\x00\x0b\x08\x00\x01\x00\x01\x01\x01\x11\x00", 13);
+            const std::string dup_sof = std::string("\xff\xd8", 2) + sof0 + sof0 + std::string("\xff\xd9", 2);
+            rejects([&] { tidal::decode_image(dup_sof); });
         }
         std::cout << "core tests passed\n";
     } catch (const std::exception & e) { std::cerr << e.what() << '\n'; return 1; }

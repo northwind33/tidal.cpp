@@ -13,12 +13,19 @@ uint64_t mix(uint64_t h, uint64_t x) {
 
 std::vector<uint64_t> prefix_hashes(const std::vector<int32_t> & tokens, const std::vector<ImageSpan> & images) {
     std::vector<uint64_t> image(tokens.size(), 0);
-    for (const auto & span : images) {
+    std::vector<size_t> order(images.size());
+    for (size_t k = 0; k < images.size(); ++k) order[k] = k;
+    std::sort(order.begin(), order.end(), [&](size_t a, size_t b) { return images[a].offset < images[b].offset; });
+    for (size_t k = 0; k < order.size(); ++k) {
+        const auto & span = images[order[k]];
         const uint64_t h = span.embedding ? span.embedding->hash : span.image ? span.image->hash() : 0;
         const int count = span.embedding ? span.embedding->tokens() : -1;
+        const size_t start = size_t(std::max(span.offset, 0));
+        size_t end = count < 0 ? tokens.size() : std::min(tokens.size(), start + size_t(count));
+        if (count < 0 && k + 1 < order.size()) end = std::min(end, size_t(std::max(images[order[k + 1]].offset, 0)));
         // Placeholder runs are contiguous image tokens; mark the whole run.
-        for (size_t i = size_t(std::max(span.offset, 0)); i < tokens.size() && (count < 0 || int(i) < span.offset + count); ++i) {
-            if (count < 0 && i > size_t(span.offset) && tokens[i] != tokens[size_t(span.offset)]) break;
+        for (size_t i = start; i < end; ++i) {
+            if (count < 0 && i > start && tokens[i] != tokens[start]) break;
             image[i] = h | 1;
         }
     }

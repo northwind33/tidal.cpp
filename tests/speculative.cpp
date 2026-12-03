@@ -99,6 +99,30 @@ int main(int argc, char ** argv) {
             // Redrafting with another pending token must not keep the old MTP row.
             stepped.draft((next + 1) % c.vocab, 2);
             require(stepped.draft(next, 3) == d, "Redraft kept a stale MTP row");
+            // Vision embeddings must feed the MTP block across layer-major, hybrid,
+            // and mid-image split prefill paths, not the raw placeholder token embedding.
+            auto make_emb = [&](bool alt) {
+                auto emb = std::make_shared<tidal::ImageEmbedding>();
+                emb->grid_width = 2; emb->grid_height = 2;
+                emb->values.resize(size_t(4) * c.hidden);
+                for (size_t i = 0; i < emb->values.size(); ++i)
+                    emb->values[i] = alt ? 2.0f * std::cos(float(i + 1) * 1.13f) + 0.5f
+                                         : 2.0f * std::sin(float(i + 1) * 0.37f);
+                return emb;
+            };
+            const int img_at = int(sequence.size()) - 4;
+            const std::vector<tidal::ImageSpan> span_a{{img_at, nullptr, make_emb(false)}};
+            const std::vector<tidal::ImageSpan> span_b{{img_at, nullptr, make_emb(true)}};
+            tidal::Engine vis_layer(argv[1], layer_options), vis_hybrid(argv[1], options),
+                          vis_split(argv[1], options), vis_other(argv[1], options);
+            vis_layer.prefill(sequence, span_a, false);
+            vis_hybrid.prefill(sequence, span_a, false);
+            vis_split.prefill_cached(sequence, span_a, false, {img_at + 2});
+            vis_other.prefill(sequence, span_b, false);
+            const auto da = vis_layer.draft(next, 3), db = vis_hybrid.draft(next, 3),
+                       ds = vis_split.draft(next, 3), dc = vis_other.draft(next, 3);
+            require(da == db && db == ds, "MTP drafts with vision embeddings depend on prefill path");
+            require(da != dc, "MTP ignored vision embeddings");
         }
         std::cout << "verified " << s.speculative_drafted << " drafts, accepted " << s.speculative_accepted << " in " << round << " rounds\n";
         std::cout << "speculative verification passed\n";

@@ -120,6 +120,7 @@ private:
     std::atomic<uint64_t> ticket_{0};
     std::atomic<int> finished_{0};
     const std::function<void(int)> * job_ = nullptr;
+    std::exception_ptr error_;
     int tasks_ = 0;
     uint64_t generation_ = 0;
     bool stop_ = false;

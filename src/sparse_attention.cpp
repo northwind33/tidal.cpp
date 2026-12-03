@@ -28,6 +28,9 @@ namespace {
 using Dot = void (*)(const float * q, int rows, int dim, const uint16_t * k, float * out);
 using Axpy = void (*)(float * acc, const float * p, int rows, int dim, const uint16_t * v);
 
+inline float max_nan(float a, float b) {
+    return (a > b || std::isnan(a)) ? a : b;
+}
 template<bool F16> inline float widen(uint16_t x) {
     if constexpr (F16) return ggml_fp16_to_fp32(ggml_fp16_t(x));
     else { ggml_bf16_t b; b.bits = x; return ggml_bf16_to_fp32(b); }
@@ -88,6 +91,8 @@ template<bool F16> __attribute__((target("avx2,fma,f16c"))) void axpy_avx2(float
 // pass read each head's probabilities contiguously.
 __attribute__((target("avx2,fma"))) inline __m256 exp256(__m256 x) {
     // Cephes-style expf: 2^n * p(r), |relative error| ~ 2 ulp over the clamp range.
+    // Preserve NaN lanes: x86 vminps/vmaxps return their second operand on NaN.
+    const __m256 nan = _mm256_cmp_ps(x, x, _CMP_UNORD_Q);
     x = _mm256_max_ps(_mm256_min_ps(x, _mm256_set1_ps(88.3762626647949f)), _mm256_set1_ps(-87.3365478515625f));
     __m256 n = _mm256_round_ps(_mm256_mul_ps(x, _mm256_set1_ps(1.44269504088896341f)), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
     __m256 r = _mm256_fnmadd_ps(n, _mm256_set1_ps(0.693359375f), x);
@@ -100,7 +105,7 @@ __attribute__((target("avx2,fma"))) inline __m256 exp256(__m256 x) {
     y = _mm256_fmadd_ps(y, r, _mm256_set1_ps(5.0000001201e-1f));
     y = _mm256_fmadd_ps(y, _mm256_mul_ps(r, r), _mm256_add_ps(r, _mm256_set1_ps(1.0f)));
     const __m256i e = _mm256_slli_epi32(_mm256_add_epi32(_mm256_cvtps_epi32(n), _mm256_set1_epi32(127)), 23);
-    return _mm256_mul_ps(y, _mm256_castsi256_ps(e));
+    return _mm256_or_ps(_mm256_mul_ps(y, _mm256_castsi256_ps(e)), nan);
 }
 // KV rows of one head are 256-512 B spread at kv_heads * width strides, so the
 // hardware prefetcher (bounded by 4-KiB pages) cannot run ahead; prefetch rows.
@@ -212,10 +217,16 @@ void tiled_task(const float * q, int group, int dim, const uint16_t * const * kr
     for (int h = 0; h < group; ++h) {
         float * s = scores.data() + size_t(h) * stride;
         __m256 m = _mm256_set1_ps(-std::numeric_limits<float>::infinity());
-        for (int t = 0; t < full; t += 8) m = _mm256_max_ps(m, _mm256_loadu_ps(s + t));
-        alignas(32) float lanes[8]; _mm256_store_ps(lanes, m);
-        float top = *std::max_element(lanes, lanes + 8);
-        for (int t = full; t < count; ++t) top = std::max(top, s[t]);
+        __m256 any_nan = _mm256_setzero_ps();
+        for (int t = 0; t < full; t += 8) {
+            const __m256 v = _mm256_loadu_ps(s + t);
+            m = _mm256_max_ps(m, v);
+            any_nan = _mm256_or_ps(any_nan, _mm256_cmp_ps(v, v, _CMP_UNORD_Q));
+        }
+        alignas(32) float lanes[8]; _mm256_store_ps(lanes, _mm256_or_ps(m, any_nan));
+        float top = lanes[0];
+        for (int l = 1; l < 8; ++l) top = max_nan(top, lanes[l]);
+        for (int t = full; t < count; ++t) top = max_nan(top, s[t]);
         const __m256 tv = _mm256_set1_ps(top);
         __m256 total = _mm256_setzero_ps();
         for (int t = 0; t < full; t += 8) {
@@ -270,7 +281,12 @@ void WorkerPool::drain(uint64_t generation, int tasks, const std::function<void(
     uint64_t ticket = ticket_.load(std::memory_order_acquire);
     while ((ticket >> 32) == generation && int(ticket & 0xffffffffu) < tasks) {
         if (!ticket_.compare_exchange_weak(ticket, ticket + 1, std::memory_order_acq_rel, std::memory_order_acquire)) continue;
-        (*job)(int(ticket & 0xffffffffu));
+        try {
+            (*job)(int(ticket & 0xffffffffu));
+        } catch (...) {
+            std::lock_guard lock(mutex_);
+            if (!error_) error_ = std::current_exception();
+        }
         finished_.fetch_add(1, std::memory_order_acq_rel);
         ticket = ticket_.load(std::memory_order_acquire);
     }
@@ -300,7 +316,7 @@ void WorkerPool::run(int tasks, const std::function<void(int)> & fn) {
         generation = (generation_ + 1) & 0xffffffffu;
         if (!generation) generation = 1;
         generation_ = generation;
-        job_ = &fn; tasks_ = tasks;
+        job_ = &fn; tasks_ = tasks; error_ = nullptr;
         finished_.store(0, std::memory_order_relaxed);
         ticket_.store(generation << 32, std::memory_order_release);
     }
@@ -312,6 +328,11 @@ void WorkerPool::run(int tasks, const std::function<void(int)> & fn) {
     // A claimed task always finishes before run() returns, so job pointers held
     // by workers are dereferenced only while fn is alive.
     while (finished_.load(std::memory_order_acquire) != tasks) _mm_pause_or_yield();
+    if (error_) {
+        auto err = error_;
+        error_ = nullptr;
+        std::rethrow_exception(err);
+    }
 }
 
 SparseAttention::SparseAttention(int heads, int kv_heads, int dim, int capacity, int threads,
@@ -450,7 +471,7 @@ std::vector<float> SparseAttention::attend(const std::vector<float> & query,
         float * maximum = result, * sum = result + group, * acc = result + 2 * group;
         for (int r = 0; r < group; ++r) { maximum[r] = -std::numeric_limits<float>::infinity(); sum[r] = 0; }
         for (int64_t i = 0; i < count; ++i)
-            for (int r = 0; r < group; ++r) maximum[r] = std::max(maximum[r], scores[size_t(i) * group + r]);
+            for (int r = 0; r < group; ++r) maximum[r] = max_nan(maximum[r], scores[size_t(i) * group + r]);
         for (int64_t i = 0; i < count; ++i)
             for (int r = 0; r < group; ++r) {
                 float & p = scores[size_t(i) * group + r];
@@ -471,7 +492,7 @@ std::vector<float> SparseAttention::attend(const std::vector<float> & query,
     for (int g = 0; g < kv_heads_; ++g)
         for (int r = 0; r < group; ++r) {
             float maximum = -std::numeric_limits<float>::infinity(), denominator = 0;
-            for (int c = 0; c < chunks; ++c) maximum = std::max(maximum, partial[size_t(g * chunks + c) * stride + r]);
+            for (int c = 0; c < chunks; ++c) maximum = max_nan(maximum, partial[size_t(g * chunks + c) * stride + r]);
             float * out = result.data() + size_t(g * group + r) * dim_;
             for (int c = 0; c < chunks; ++c) {
                 const float * part = partial.data() + size_t(g * chunks + c) * stride;
@@ -565,7 +586,7 @@ std::vector<float> SparseAttention::attend_batch(const std::vector<float> & quer
                         krows.data(), vrows.data(), count, target, profiler, phase, position + i, layer, g * group);
                     if (!present[slot]) { present[slot] = 1; continue; }
                     for (int r = 0; r < group; ++r) {
-                        const float top = std::max(state[r], piece[r]);
+                        const float top = max_nan(state[r], piece[r]);
                         const float old_weight = std::exp(state[r] - top), new_weight = std::exp(piece[r] - top);
                         state[r] = top;
                         state[group + r] = state[group + r] * old_weight + piece[group + r] * new_weight;
@@ -587,7 +608,7 @@ std::vector<float> SparseAttention::attend_batch(const std::vector<float> & quer
                     float maximum = -std::numeric_limits<float>::infinity(), denominator = 0;
                     for (int span = 0; span < spans; ++span) {
                         const size_t slot = size_t(g * spans + span) * n + i;
-                        if (present[slot]) maximum = std::max(maximum, partial[slot * stride + r]);
+                        if (present[slot]) maximum = max_nan(maximum, partial[slot * stride + r]);
                     }
                     float * out = result.data() + i * width + size_t(g * group + r) * dim_;
                     for (int span = 0; span < spans; ++span) {
