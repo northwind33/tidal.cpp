@@ -22,6 +22,11 @@ class PrefillMemory {
     int layer_ = -1;
     std::vector<int> protected_;
     bool device_;
+    ggml_backend_buffer_type_t graph_buft_ = nullptr;
+    std::unique_ptr<ggml_gallocr, decltype(&ggml_gallocr_free)> graph_alloc_{nullptr, ggml_gallocr_free};
+    std::unique_ptr<ggml_gallocr, decltype(&ggml_gallocr_free)> graph_probe_{nullptr, ggml_gallocr_free};
+    uint64_t graph_reserved_bytes_ = 0;
+    bool graph_in_use_ = false;
     uint64_t available() const;
     bool make_room(uint64_t bytes, bool required);
     void upload(int id, bool asynchronous, const char * phase);
@@ -30,9 +35,15 @@ public:
     std::function<void()> reclaim_completed;
     std::function<void()> wait_transfers;
     PrefillMemory(Model &, ggml_backend_t, Statistics &, Profiler &, const Options &);
+    ~PrefillMemory();
     void protect(int layer, std::vector<int> groups);
     void acquire(uint64_t bytes);
     void release(uint64_t bytes);
+    // Reuses one compute allocator across prefill chunks; throws PrefillAllocationError
+    // if the graph cannot fit even after reclaiming idle workspace and evictable weights.
+    ggml_gallocr * alloc_graph(ggml_backend_t backend, ggml_cgraph * graph);
+    void end_graph();
+    void release_graph();
     void prefetch(std::vector<int> groups);
     void restore();
     int initial_chunk(int tokens, uint64_t bytes_per_token, int requested) const;

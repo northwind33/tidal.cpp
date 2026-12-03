@@ -17,6 +17,69 @@ PrefillMemory::PrefillMemory(Model & m, ggml_backend_t b, Statistics & s, Profil
     stats_.prefill_reserve_bytes = std::max(stats_.prefill_reserve_bytes, reserve_);
 }
 
+PrefillMemory::~PrefillMemory() {
+    release_graph();
+}
+
+void PrefillMemory::release_graph() {
+    if (graph_in_use_) return;
+    graph_alloc_.reset();
+    graph_probe_.reset();
+    graph_buft_ = nullptr;
+    if (graph_reserved_bytes_) {
+        release(graph_reserved_bytes_);
+        graph_reserved_bytes_ = 0;
+    }
+}
+
+void PrefillMemory::end_graph() {
+    graph_in_use_ = false;
+}
+
+ggml_gallocr * PrefillMemory::alloc_graph(ggml_backend_t backend, ggml_cgraph * graph) {
+    if (graph_in_use_) return nullptr;
+    auto * buft = ggml_backend_get_default_buffer_type(backend);
+    if (graph_buft_ != buft) release_graph();
+    if (!graph_probe_) {
+        graph_probe_.reset(ggml_gallocr_new(buft));
+        if (!graph_probe_) throw std::runtime_error("Cannot create prefill graph probe");
+        graph_buft_ = buft;
+    }
+    size_t needed = 0;
+    ggml_gallocr_reserve_n_size(graph_probe_.get(), graph, nullptr, nullptr, &needed);
+    if (!graph_alloc_ || needed > graph_reserved_bytes_) {
+        release_graph();
+        graph_buft_ = buft;
+        graph_probe_.reset(ggml_gallocr_new(buft));
+        graph_alloc_.reset(ggml_gallocr_new(buft));
+        if (!graph_probe_ || !graph_alloc_) throw std::runtime_error("Cannot create prefill graph allocator");
+        acquire(needed);
+        if (!ggml_gallocr_reserve(graph_alloc_.get(), graph)) {
+            graph_alloc_.reset();
+            release(needed);
+            throw PrefillAllocationError("Insufficient VRAM for prefill graph reservation");
+        }
+        const uint64_t actual = ggml_gallocr_get_buffer_size(graph_alloc_.get(), 0);
+        if (actual > needed) acquire(actual - needed);
+        else if (actual < needed) release(needed - actual);
+        graph_reserved_bytes_ = actual;
+    }
+    if (!ggml_gallocr_alloc_graph(graph_alloc_.get(), graph)) {
+        release_graph();
+        throw PrefillAllocationError("Insufficient VRAM for prefill graph allocation");
+    }
+    const uint64_t after = ggml_gallocr_get_buffer_size(graph_alloc_.get(), 0);
+    if (after > graph_reserved_bytes_) {
+        acquire(after - graph_reserved_bytes_);
+        graph_reserved_bytes_ = after;
+    } else if (after < graph_reserved_bytes_) {
+        release(graph_reserved_bytes_ - after);
+        graph_reserved_bytes_ = after;
+    }
+    graph_in_use_ = true;
+    return graph_alloc_.get();
+}
+
 int PrefillMemory::initial_chunk(int tokens, uint64_t bytes_per_token, int requested) const {
     if (requested) return std::min(tokens, requested);
     size_t free = 0, total = 0;
@@ -24,10 +87,11 @@ int PrefillMemory::initial_chunk(int tokens, uint64_t bytes_per_token, int reque
     uint64_t reclaimable = 0;
     for (int id : weight_eviction_order(model_.groups, layer_, protected_))
         if (model_.resident(id)) reclaimable += model_.groups[id].allocation_bytes;
-    uint64_t capacity = device_ ? uint64_t(free) + reclaimable : UINT64_MAX;
+    const uint64_t idle_graph = graph_in_use_ ? 0 : graph_reserved_bytes_;
+    uint64_t capacity = device_ ? uint64_t(free) + reclaimable + idle_graph : UINT64_MAX;
     capacity = capacity > reserve_ ? capacity - reserve_ : 0;
     if (limit_) {
-        const uint64_t fixed = uint64_t(model_.resident_bytes()) - reclaimable + workspace_;
+        const uint64_t fixed = uint64_t(model_.resident_bytes()) - reclaimable + (workspace_ - idle_graph);
         capacity = std::min(capacity, limit_ > fixed ? limit_ - fixed : 0);
     }
     // Spend at most a quarter of the reclaimable budget on temporary graphs.
@@ -50,6 +114,10 @@ uint64_t PrefillMemory::available() const {
 bool PrefillMemory::make_room(uint64_t bytes, bool required) {
     if (reclaim_completed) reclaim_completed();
     if (available() >= bytes) return true;
+    if (!graph_in_use_ && graph_reserved_bytes_) {
+        release_graph();
+        if (available() >= bytes) return true;
+    }
     for (int id : weight_eviction_order(model_.groups, layer_, protected_)) {
         if (!model_.resident(id)) continue;
         auto & g = model_.groups[id];
@@ -113,6 +181,7 @@ void PrefillMemory::prefetch(std::vector<int> groups) {
     protected_ = std::move(saved);
 }
 void PrefillMemory::restore() {
+    release_graph();
     if (workspace_) throw std::logic_error("Restore weights only after releasing prefill workspace");
     model_.wait_all();
     // Prefill workspace/kernel headroom does not constrain the original decode

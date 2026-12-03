@@ -60,6 +60,7 @@ public:
     ggml_gallocr * shared = nullptr;
     std::unique_ptr<ggml_gallocr, decltype(&ggml_gallocr_free)> allocator{nullptr, ggml_gallocr_free};
     size_t allocated_bytes = 0;
+    bool memory_graph = false;
     bool reserved = false;
     std::function<void()> before_compute;
     Statistics & stats;
@@ -77,6 +78,7 @@ public:
         ProfileScope release(&profiler, "host", "graph_free", phase, position, layer, "CPU");
         storage.reset();
         allocator.reset();
+        if (memory_graph) memory->end_graph();
         if (memory && allocated_bytes) memory->release(allocated_bytes);
         ctx.reset();
     }
@@ -166,13 +168,17 @@ public:
         validation.finish();
         ProfileScope allocation(&profiler, "host", "graph_allocate", phase, position, layer, "CPU");
         if (memory) {
-            allocator.reset(ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend)));
-            if (!allocator) throw std::runtime_error("Cannot create prefill graph allocator");
-            size_t bytes = 0;
-            ggml_gallocr_reserve_n_size(allocator.get(), graph, nullptr, nullptr, &bytes);
-            memory->acquire(bytes); allocated_bytes = bytes;
-            if (!ggml_gallocr_reserve(allocator.get(), graph)) throw PrefillAllocationError("Insufficient VRAM for prefill graph reservation");
-            if (!ggml_gallocr_alloc_graph(allocator.get(), graph)) throw PrefillAllocationError("Insufficient VRAM for prefill graph allocation");
+            if (memory->alloc_graph(backend, graph)) {
+                memory_graph = true;
+            } else {
+                allocator.reset(ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend)));
+                if (!allocator) throw std::runtime_error("Cannot create prefill graph allocator");
+                size_t bytes = 0;
+                ggml_gallocr_reserve_n_size(allocator.get(), graph, nullptr, nullptr, &bytes);
+                memory->acquire(bytes); allocated_bytes = bytes;
+                if (!ggml_gallocr_reserve(allocator.get(), graph)) throw PrefillAllocationError("Insufficient VRAM for prefill graph reservation");
+                if (!ggml_gallocr_alloc_graph(allocator.get(), graph)) throw PrefillAllocationError("Insufficient VRAM for prefill graph allocation");
+            }
         } else if (shared) {
             // The previous decode graph has completed (run() synchronizes), so a
             // buffer growth inside the allocator cannot free memory in use.
@@ -2184,6 +2190,7 @@ struct Engine::Impl {
                 if (exporter) exporter->finish();
             }
             memory.reclaim_completed = {}; memory.wait_transfers = {};
+            memory.release_graph();
             // Release kernel-pool scratch before restoring the decode weight layout.
             prefill_backend.reset();
             memory.restore();
