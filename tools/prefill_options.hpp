@@ -119,5 +119,6 @@ inline void prefill_stats(std::ostream & out, const tidal::Statistics & s) {
         << ",\"speculative_verifications\":" << s.speculative_verifications
         << ",\"speculative_drafted\":" << s.speculative_drafted
         << ",\"speculative_accepted\":" << s.speculative_accepted
-        << ",\"mtp_drafts\":" << s.mtp_drafts;
+        << ",\"mtp_drafts\":" << s.mtp_drafts
+        << ",\"block_drafts\":" << s.block_drafts;
 }

@@ -220,6 +220,10 @@ transfer-byte budgets are also verified. Test coverage and per-format error
 bounds are documented in [the validation contract](docs/validation.md).
 Native Qwen3.5 has separate fixture and opt-in public-model tests, including full
 causal attention, tied embeddings, MTP exclusion and CUDA/CPU placement checks.
+Experimental block-diffusion drafter support (`dspark`, `dspine`, `dflash2`; see
+[speculative decoding](docs/speculative.md)) is covered only by static checks and
+synthetic dummy-model / NumPy reference tests and has **not** been validated on
+real `qwen35exp`/`qwen4exp` checkpoints.
 
 CI builds and tests the CPU implementation and compiles/links the CUDA path for
 SM 7.5. The CUDA CI job's numerical tests use **CPU mode** because hosted runners

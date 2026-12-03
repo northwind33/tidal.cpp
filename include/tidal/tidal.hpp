@@ -84,6 +84,10 @@ enum class KVPlacement { CPU, GPU };
 // Where the vision tower's weights live; the encoder runs on that device.
 // Auto follows Options::backend.
 enum class VisionPlacement { Auto, GPU, CPU };
+// Block-diffusion speculative drafter variant (Options::draft_model).
+enum class DrafterType { Auto, DSpark, DSpine, DFlash2 };
+const char * drafter_type_name(DrafterType type);
+DrafterType parse_drafter_type(const std::string & name);
 
 struct SamplingConfig {
     SamplingBackend backend = SamplingBackend::Device;
@@ -176,6 +180,13 @@ struct Options {
     // model file without one needs mtp_model, a sidecar GGUF of the MTP tensors.
     bool mtp = false;
     std::string mtp_model;
+    // Block-diffusion drafter GGUF (DSpark, DSpine, or DFlash2) for Engine::draft.
+    // Mutually exclusive with mtp / mtp_model. Auto detects the variant from the
+    // GGUF metadata and tensors; an explicit type validates that it matches.
+    std::string draft_model;
+    DrafterType draft_type = DrafterType::Auto;
+    // DSpark confidence-head threshold in (0, 1); zero disables early pruning.
+    float draft_confidence_threshold = 0.0f;
     // Vision tower: an mmproj GGUF of the Qwen3-VL ViT and merger
     // (clip.projector_type qwen3vl_merger), as published for Qwen3.5, Qwen3.8
     // and Qwen3.8-Flash-Next (qwen4exp). Empty disables image input.
@@ -227,10 +238,18 @@ struct VisionInfo {
     uint64_t parameters = 0, weight_bytes = 0;
 };
 
+struct DrafterInfo {
+    bool enabled = false;
+    std::string type;       // "dspark" | "dspine" | "dflash2"
+    int layers = 0, hidden = 0, block_size = 0;
+    std::vector<int> target_layers;
+    uint64_t parameters = 0, weight_bytes = 0, kv_bytes = 0;
+};
+
 // One tensor of the loaded model and the unit that computes with it.
 struct TensorPlacement {
     std::string name;
-    std::string component;  // text | mtp | vision
+    std::string component;  // text | mtp | draft | vision
     std::string role;       // weight | state | kv_cache
     std::string group;      // Weight group or layer the tensor belongs to.
     std::string type;       // ggml type as stored in memory.
@@ -285,7 +304,8 @@ struct Statistics {
     uint64_t cache_store_saved_bytes = 0;       // KV rows and snapshots copied into the store.
     double cache_store_restore_ms = 0, cache_store_save_ms = 0;
     uint64_t speculative_verifications = 0, speculative_drafted = 0, speculative_accepted = 0;
-    uint64_t mtp_drafts = 0; // Engine::draft calls.
+    uint64_t mtp_drafts = 0; // Engine::draft calls (MTP).
+    uint64_t block_drafts = 0; // Engine::draft calls (DSpark/DSpine/DFlash2).
     uint64_t images_encoded = 0, image_tokens = 0; // Vision tower runs and their output tokens.
     double vision_ms = 0;                          // Preprocessing and encoding.
 };
@@ -391,9 +411,12 @@ public:
     // consumed and is the next call's `token`. With deterministic drafts the
     // output distribution equals decode + sample.
     std::vector<int32_t> verify(int32_t token, const std::vector<int32_t> & drafts);
-    // MTP (Options::mtp): greedy guesses of up to `count` tokens that follow
-    // `token`, the sampled but not yet consumed next token.
+    // MTP (Options::mtp) or block drafter (Options::draft_model: DSpark, DSpine,
+    // DFlash2): greedy guesses of up to `count` tokens that follow `token`, the
+    // sampled but not yet consumed next token.
     std::vector<int32_t> draft(int32_t token, int count);
+    bool has_drafter() const;
+    DrafterInfo drafter_info() const;
     // Draw from the last decoded position; consumes RNG but no context token.
     int32_t sample();
     // Replaces the sampling parameters and reseeds the generator, keeping the

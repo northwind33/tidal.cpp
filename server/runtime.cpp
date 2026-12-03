@@ -46,7 +46,10 @@ void Runtime::work() {
     // The engine is created, used and destroyed on this thread only.
     try {
         auto options = config_.options;
-        if (config_.draft_tokens) { options.max_draft_tokens = config_.draft_tokens; options.mtp = true; }
+        if (config_.draft_tokens) {
+            options.max_draft_tokens = config_.draft_tokens;
+            if (options.draft_model.empty()) options.mtp = true;
+        }
         engine_ = std::make_unique<Engine>(config_.model, options);
         model_ = engine_->config();
         model_info_ = engine_->model_info();
@@ -54,6 +57,7 @@ void Runtime::work() {
         tokenizer_ = std::make_unique<Tokenizer>(config_.model, model_.vocab);
         chat_ = std::make_unique<ChatFormat>(tokenizer_->metadata().chat_template, config_.chat_template);
         vision_ = engine_->vision_info();
+        drafter_ = engine_->drafter_info();
         image_pad_ = model_.image_token >= 0 ? model_.image_token : tokenizer_->added_token("<|image_pad|>");
         if (vision_.enabled && image_pad_ < 0) throw std::runtime_error("The tokenizer has no <|image_pad|> token for image input");
         { std::lock_guard lock(mutex_); placements_ = engine_->tensor_placements(); }

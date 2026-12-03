@@ -18,14 +18,15 @@ template<class T> void array(std::ostream & out, const std::vector<T> & values) 
 }
 int main(int argc, char ** argv) {
     try {
-        Args args(argc, argv, prefill_options(sampling_options({"--help", "--model", "--backend", "--device", "--threads", "--tokens", "--steps", "--json", "--repeat", "--context", "--stop-at-eos", "--draft-tokens", "--mtp"})));
+        Args args(argc, argv, prefill_options(sampling_options({"--help", "--model", "--backend", "--device", "--threads", "--tokens", "--steps", "--json", "--repeat", "--context", "--stop-at-eos", "--draft-tokens", "--mtp", "--draft-model", "--drafter", "--draft-confidence"})));
         if (!args.get("--help").empty()) {
             std::cout << "tidal-cli --model tiny.gguf [--backend cuda|vulkan|cpu] [--device 0] [--threads 4] "
                          "[--tokens 1,2,3] [--steps 8] [--json trace.json] [--repeat 1] [--context N] [--stop-at-eos 0|1]\n"
-                         "  [--draft-tokens 0] [--mtp mtp|SIDECAR.gguf]\n"
-                         "--draft-tokens N generates speculatively: MTP drafts (--mtp) are verified in one\n"
-                         "CPU-KV hybrid batch per step; it needs --logits 0. --mtp mtp uses the model's own\n"
-                         "MTP block, otherwise a sidecar GGUF holding only the MTP tensors.\n";
+                         "  [--draft-tokens 0] [--mtp mtp|SIDECAR.gguf | --draft-model DRAFTER.gguf [--drafter auto|dspark|dspine|dflash2] [--draft-confidence 0]]\n"
+                         "--draft-tokens N generates speculatively: MTP (--mtp) or block-diffusion (--draft-model:\n"
+                         "dspark, dspine, dflash2) drafts are verified in one CPU-KV hybrid batch per step; it needs\n"
+                         "--logits 0. --mtp mtp uses the model's own MTP block, otherwise a sidecar GGUF holding only\n"
+                         "the MTP tensors. --draft-confidence filters DSpark tail drafts when a confidence head exists.\n";
             sampling_help(std::cout);
             prefill_help(std::cout);
             return 0;
@@ -45,13 +46,33 @@ int main(int argc, char ** argv) {
         const bool capture = capture_logits(args, args.contains("--json"));
         options.context = args.integer("--context", 0);
         const int draft_tokens = args.integer("--draft-tokens", 0);
+        const auto mtp = args.get("--mtp");
+        const auto draft_model = args.get("--draft-model");
         if (draft_tokens) {
-            const auto mtp = args.get("--mtp");
-            if (mtp.empty()) throw std::invalid_argument("--draft-tokens requires --mtp");
+            if (mtp.empty() && draft_model.empty())
+                throw std::invalid_argument("--draft-tokens requires --mtp or --draft-model");
+            if (!mtp.empty() && !draft_model.empty())
+                throw std::invalid_argument("--mtp and --draft-model are mutually exclusive");
             if (capture) throw std::invalid_argument("Speculative generation does not capture per-step logits; pass --logits 0");
-            options.max_draft_tokens = draft_tokens; options.mtp = true;
-            if (mtp != "mtp") options.mtp_model = mtp;
-        } else if (!args.get("--mtp").empty()) throw std::invalid_argument("--mtp requires --draft-tokens");
+            options.max_draft_tokens = draft_tokens;
+            if (!mtp.empty()) {
+                options.mtp = true;
+                if (mtp != "mtp") options.mtp_model = mtp;
+            } else {
+                options.draft_model = draft_model;
+            }
+        } else if (!mtp.empty() || !draft_model.empty()) {
+            throw std::invalid_argument("--mtp and --draft-model require --draft-tokens");
+        }
+        if (args.contains("--drafter")) options.draft_type = tidal::parse_drafter_type(args.get("--drafter"));
+        if (args.contains("--draft-confidence")) {
+            const auto s = args.get("--draft-confidence");
+            float value = 0;
+            const auto [end, error] = std::from_chars(s.data(), s.data() + s.size(), value);
+            if (error != std::errc{} || end != s.data() + s.size() || !std::isfinite(value))
+                throw std::invalid_argument("Invalid number for --draft-confidence");
+            options.draft_confidence_threshold = value;
+        }
         tidal::Engine engine(path, options);
         const int stop_at_eos = args.integer("--stop-at-eos", engine.config().eos_token >= 0 ? 1 : 0);
         if (stop_at_eos != 0 && stop_at_eos != 1) throw std::invalid_argument("--stop-at-eos must be 0 or 1");

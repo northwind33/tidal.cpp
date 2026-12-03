@@ -1264,6 +1264,16 @@ void App::props(const Request &, Response & response) {
     params.sampling = default_sampling();
     params.max_tokens = config_.max_tokens;
     const auto token_text = [&](int32_t token) { return token < 0 ? std::string() : sanitize_utf8(tokenizer.piece(token, true)); };
+    Json speculative = Json::object({{"draft_tokens", runtime_.config().draft_tokens}});
+    if (runtime_.drafter().enabled) {
+        const auto & d = runtime_.drafter();
+        Json layers = Json::array();
+        for (int l : d.target_layers) layers.push(l);
+        speculative["drafter"] = Json::object({
+            {"type", d.type}, {"layers", d.layers}, {"hidden", d.hidden}, {"block_size", d.block_size},
+            {"target_layers", std::move(layers)}, {"parameters", d.parameters},
+            {"weight_bytes", d.weight_bytes}, {"kv_bytes", d.kv_bytes}});
+    }
     send_json(response, 200, Json::object({
         {"default_generation_settings", Json::object({{"id", 0}, {"n_ctx", runtime_.context()}, {"params", sampling_json(params)}})},
         {"total_slots", 1}, {"model_alias", model_name()}, {"model_path", runtime_.config().model},
@@ -1273,7 +1283,7 @@ void App::props(const Request &, Response & response) {
         {"bos_token", token_text(tokenizer.bos())}, {"eos_token", token_text(tokenizer.eos())},
         {"build_info", version}, {"backend", runtime_.backend()}, {"n_vocab", runtime_.model().vocab},
         {"tokenizer", tokenizer.byte_fallback() ? "bytes" : "bpe"},
-        {"speculative", Json::object({{"draft_tokens", runtime_.config().draft_tokens}})},
+        {"speculative", std::move(speculative)},
         {"cache_store", cache_store_json(runtime_.metrics())},
         {"thinking_default", config_.thinking.value_or(runtime_.chat().thinking_default())}}));
 }
@@ -1300,12 +1310,12 @@ Json App::vision_json() const {
         {"parameters", v.parameters}, {"weight_bytes", v.weight_bytes}});
 }
 
-// Which device holds and computes each tensor. ?component=text|mtp|vision and
+// Which device holds and computes each tensor. ?component=text|mtp|draft|vision and
 // ?role=weight|state|kv_cache filter the list; ?tensors=0 returns the summary only.
 void App::placement(const Request & request, Response & response) {
     const auto component = request.parameter("component"), role = request.parameter("role");
     const bool tensors = request.parameter("tensors") != "0";
-    for (const auto & [name, value, allowed] : {std::tuple{"component", component, "text mtp vision"},
+    for (const auto & [name, value, allowed] : {std::tuple{"component", component, "text mtp draft vision"},
                                                 std::tuple{"role", role, "weight state kv_cache"}})
         if (!value.empty() && std::string(" ") .append(allowed).append(" ").find(" " + value + " ") == std::string::npos)
             throw invalid_request(std::string("Unknown ") + name + " '" + value + "'");

@@ -19,7 +19,7 @@ python3 tests/test_residency.py --bin-dir build/dev-cuda/bin --backend cuda
 
 Every suite above also accepts `--backend vulkan` (with a `TIDAL_VULKAN` build such
 as `dev-vulkan`), as do `test_sampling.py`, `test_gpu_kv.py`, `test_speculative.py`,
-`test_vision.py`, `test_benchmark.py` and `test_qwen35_real.py`. A Vulkan build
+`test_drafter.py`, `test_vision.py`, `test_benchmark.py` and `test_qwen35_real.py`. A Vulkan build
 registers them in CTest with the label `vulkan`; `ctest -L vulkan` runs them and
 `ctest -LE vulkan` skips them where no Vulkan device exists.
 
@@ -278,3 +278,31 @@ exact asynchronous reloads (including runtime-converted formats and tied weights
 and failure on an impossible budget. CUDA tests also export KV across multiple
 staging chunks, checking the existing prefix, every BF16 byte and GPU source
 lifetime through transfer completion.
+
+## Block-diffusion drafters (DSpark, DSpine, DFlash2)
+
+> **Unvalidated on real models:** Because real `qwen35exp`/`qwen4exp` drafter
+> checkpoints are not yet available, `dspark`, `dspine`, and `dflash2` support
+> is validated **only** with static checks and synthetic dummy-model tests
+> (`drafter` in CTest / `tests/test_drafter.py`). No real-checkpoint acceptance
+> rate or real-model numerical validation has been performed yet.
+
+`tests/test_drafter.py` + `tidal-drafter-test` validate all three drafters on
+synthetic `qwen4exp` (F32 and Q8_0) and native `qwen35` dummy targets:
+
+- Independent NumPy reference-oracle token-ID parity for DSpark (`vanilla`,
+  `gated`, `rnn`, `sample_from_anchor=true|false`, `mask_embd`, `d2t` reduced
+  vocab, `conf_proj` confidence pruning, sliding window), DFlash2 (grouped
+  dynamic causal convolutions, bilinear candidate selector, sliding window), and
+  DSpine (causal block attention, multi-layer `early_read` and 1-layer
+  `DSpineCodeBridge`, serial last-write refinement, sliding window).
+- Speculative verification greedy parity and post-verification state equivalence
+  against plain decode, Q8_0 drafter matrix loading, placement reporting
+  (`component == "draft"`), cross-path draft consistency (layer-major prefill,
+  split hybrid prefill, and single-token decode), redraft idempotence,
+  prompt-cache checkpoint rollback truncation, reset determinism, and end-to-end
+  `tidal-cli` execution.
+- Strict negative validation rejecting malformed architectures, missing or extra
+  tensors, `--drafter` mismatches, out-of-range/duplicate `target_layers`,
+  non-causal DSpine blocks, unsupported confidence thresholds, invalid `d2t`
+  mappings, and mutually exclusive `--mtp` / `--draft-model` CLI flags.

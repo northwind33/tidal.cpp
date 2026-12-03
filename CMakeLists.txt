@@ -37,7 +37,7 @@ else()
 endif()
 
 add_library(tidal src/model.cpp src/qwen35.cpp src/quant.cpp src/ple.cpp src/engine.cpp src/sparse_attention.cpp src/sampling.cpp src/prefill_memory.cpp src/kv_export.cpp
-    src/vision.cpp src/image.cpp src/cache_store.cpp src/device.cpp)
+    src/vision.cpp src/image.cpp src/cache_store.cpp src/device.cpp src/drafter.cpp)
 target_include_directories(tidal PUBLIC include PRIVATE src)
 target_link_libraries(tidal PUBLIC ggml ggml-cpu)
 if(TIDAL_CUDA)
@@ -142,6 +142,8 @@ if(BUILD_TESTING)
     target_include_directories(tidal-weights-test PRIVATE src)
     add_executable(tidal-speculative-test tests/speculative.cpp)
     target_link_libraries(tidal-speculative-test PRIVATE tidal)
+    add_executable(tidal-drafter-test tests/drafter.cpp)
+    target_link_libraries(tidal-drafter-test PRIVATE tidal)
     add_executable(tidal-state-test tests/state.cpp)
     target_link_libraries(tidal-state-test PRIVATE tidal)
     add_executable(tidal-matvec-test tests/matvec.cpp)
@@ -182,6 +184,9 @@ if(BUILD_TESTING)
                 add_test(NAME speculative COMMAND ${Python3_EXECUTABLE}
                     ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_speculative.py --bin-dir $<TARGET_FILE_DIR:tidal-cli>)
                 set_tests_properties(speculative PROPERTIES TIMEOUT 600)
+                add_test(NAME drafter COMMAND ${Python3_EXECUTABLE}
+                    ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_drafter.py --bin-dir $<TARGET_FILE_DIR:tidal-cli>)
+                set_tests_properties(drafter PROPERTIES TIMEOUT 600)
                 add_test(NAME gpu-kv COMMAND ${Python3_EXECUTABLE}
                     ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_gpu_kv.py --bin-dir $<TARGET_FILE_DIR:tidal-cli>)
                 set_tests_properties(gpu-kv PROPERTIES TIMEOUT 600)
@@ -234,7 +239,7 @@ if(BUILD_TESTING)
                         session-cache:test_session_cache.py:600
                         residency:test_residency.py:180 sampling:test_sampling.py:300 qwen35:test_qwen35.py:300
                         moe:test_moe.py:300 quantization:test_quant.py:900 gpu-kv:test_gpu_kv.py:900
-                        speculative:test_speculative.py:600 benchmark:test_benchmark.py:300)
+                        speculative:test_speculative.py:600 drafter:test_drafter.py:600 benchmark:test_benchmark.py:300)
                     string(REPLACE ":" ";" check "${check}")
                     list(GET check 0 name)
                     list(GET check 1 script)

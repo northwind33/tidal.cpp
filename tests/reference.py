@@ -395,6 +395,7 @@ class Reference:
         row = self.w["token_embd.weight"][token] if embedding is None else np.asarray(embedding, dtype=np.float32)
         h = np.tile(row, (c["branches"], 1))
         selections = []
+        self.layer_hidden = []
         for layer, state in enumerate(self.states):
             p = f"blk.{layer}."
             if layer in c.get("ple.layers", []):
@@ -406,6 +407,7 @@ class Reference:
                 output, selected = self.attention(p, x, state)
                 selections.append({"layer": layer, "tokens": selected})
             h = self.ffn(p, h + injection[:, None] * output)
+            self.layer_hidden.append(h.mean(axis=0).copy())
         x, _ = self.mix("head", h, inject=False)
         self.position += 1
         self.tokens.append(token)

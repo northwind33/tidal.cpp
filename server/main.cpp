@@ -61,7 +61,8 @@ int main(int argc, char ** argv) {
     int exit_code = 0;
     try {
         Args args(argc, argv, vision_options(prefill_options({"--help", "--model", "--host", "--port", "--alias", "--api-key", "--backend",
-            "--device", "--threads", "--context", "--draft-tokens", "--mtp", "--thinking", "--chat-template", "--n-predict",
+            "--device", "--threads", "--context", "--draft-tokens", "--mtp", "--draft-model", "--drafter", "--draft-confidence",
+            "--thinking", "--chat-template", "--n-predict",
             "--webui", "--sampler", "--temp", "--top-k", "--top-p", "--min-p", "--repeat-penalty", "--frequency-penalty",
             "--presence-penalty", "--penalty-last-n", "--seed", "--cache-min-tokens", "--cache-snapshots", "--cache-ram", "--cache-disk",
             "--cache-dir", "--cache-chunk-tokens", "--cache-branch-tokens"})));
@@ -69,7 +70,8 @@ int main(int argc, char ** argv) {
             std::cout <<
                 "tidal-server --model MODEL.gguf [--host 127.0.0.1] [--port 8080] [--alias NAME] [--api-key KEY]\n"
                 "  [--backend cuda|vulkan|cpu] [--device 0] [--threads 4] [--context N]\n"
-                "  [--draft-tokens 0] [--mtp mtp|SIDECAR.gguf] [--thinking auto|on|off]\n"
+                "  [--draft-tokens 0] [--mtp mtp|SIDECAR.gguf | --draft-model DRAFTER.gguf [--drafter auto|dspark|dspine|dflash2] [--draft-confidence 0]]\n"
+                "  [--thinking auto|on|off]\n"
                 "  [--chat-template auto|chatml|qwen35|qwen38] [--n-predict -1] [--webui 1]\n"
                 "  [--sampler device|cpu] [--temp T] [--top-k K] [--top-p P] [--min-p P] [--repeat-penalty R]\n"
                 "  [--frequency-penalty F] [--presence-penalty F] [--penalty-last-n N] [--seed S]\n"
@@ -94,7 +96,8 @@ int main(int argc, char ** argv) {
                 "Sampling flags set the defaults of requests that do not give a value; unset flags use the\n"
                 "model's GGUF sampling metadata, then temperature 0.8, top-k 40, top-p 0.95, min-p 0.05.\n"
                 "--seed fixes the default seed; otherwise each request without a seed draws a new one.\n"
-                "--draft-tokens N generates speculatively with MTP drafts (--mtp, as in tidal-cli).\n"
+                "--draft-tokens N generates speculatively with MTP (--mtp) or block-diffusion (--draft-model:\n"
+                "dspark, dspine, dflash2) drafts, as in tidal-cli.\n"
                 "--thinking sets whether chat replies think when a request does not say; auto follows the\n"
                 "model's template. --api-key requires 'Authorization: Bearer KEY' or 'x-api-key: KEY'.\n"
                 "With --vision-model, chat messages accept images (OpenAI image_url data URIs, Anthropic base64\n"
@@ -118,11 +121,23 @@ int main(int argc, char ** argv) {
         configure_prefill(args, options);
         configure_vision(args, options);
         runtime_config.draft_tokens = args.integer("--draft-tokens", 0);
+        const auto mtp = args.get("--mtp");
+        const auto draft_model = args.get("--draft-model");
         if (runtime_config.draft_tokens) {
-            const auto mtp = args.get("--mtp");
-            if (mtp.empty()) throw std::invalid_argument("--draft-tokens requires --mtp");
-            if (mtp != "mtp") options.mtp_model = mtp;
-        } else if (!args.get("--mtp").empty()) throw std::invalid_argument("--mtp requires --draft-tokens");
+            if (mtp.empty() && draft_model.empty())
+                throw std::invalid_argument("--draft-tokens requires --mtp or --draft-model");
+            if (!mtp.empty() && !draft_model.empty())
+                throw std::invalid_argument("--mtp and --draft-model are mutually exclusive");
+            if (!mtp.empty()) {
+                if (mtp != "mtp") options.mtp_model = mtp;
+            } else {
+                options.draft_model = draft_model;
+            }
+        } else if (!mtp.empty() || !draft_model.empty()) {
+            throw std::invalid_argument("--mtp and --draft-model require --draft-tokens");
+        }
+        if (args.contains("--drafter")) options.draft_type = tidal::parse_drafter_type(args.get("--drafter"));
+        if (const auto conf = real(args, "--draft-confidence")) options.draft_confidence_threshold = *conf;
         runtime_config.chat_template = args.get("--chat-template", "auto");
         runtime_config.cache_snapshots = args.integer("--cache-snapshots", 16);
         if (runtime_config.cache_snapshots < 0) throw std::invalid_argument("--cache-snapshots must not be negative");

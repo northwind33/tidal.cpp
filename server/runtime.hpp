@@ -115,6 +115,7 @@ public:
     const std::string & backend() const { return backend_; }
     const RuntimeConfig & config() const { return config_; }
     const VisionInfo & vision() const { return vision_; }
+    const DrafterInfo & drafter() const { return drafter_; }
     // Joins tokenized text segments with the placeholder tokens of the images
     // between them (segments.size() == images.size() + 1). Throws ApiError for
     // a count mismatch, an invalid image or when no vision model is loaded.
@@ -152,6 +153,7 @@ private:
     ModelInfo model_info_;
     std::string backend_, error_;
     VisionInfo vision_;
+    DrafterInfo drafter_;
     int32_t image_pad_ = -1;
     std::vector<TensorPlacement> placements_;
     std::atomic<State> state_{State::Loading};

@@ -6,6 +6,7 @@
 #include "kv_export.hpp"
 #include "profiler.hpp"
 #include "vision.hpp"
+#include "drafter.hpp"
 #include "device.hpp"
 #include "ggml-cpu.h"
 
@@ -320,6 +321,10 @@ struct Engine::Impl {
     ggml_tensor * mtp_backlog = nullptr;
     int mtp_next = 0;
     int32_t mtp_drafted_for = -1; // token the current MTP row of position - 1 was drafted with
+    // Block-diffusion drafter (DSpark, DSpine, DFlash2) and per-batch target feature staging
+    // [hidden, target_layers.size(), max_capture] inside state_buffer.
+    std::unique_ptr<BlockDrafter> drafter;
+    ggml_tensor * draft_capture = nullptr;
     std::vector<int32_t> previous_tokens;
     // Vision tower (Options::vision_model) and recently encoded images by hash.
     std::unique_ptr<VisionEncoder> vision;
@@ -406,11 +411,24 @@ struct Engine::Impl {
         }
         if (options.mtp) {
             if (!spec_tokens) throw std::invalid_argument("MTP drafting requires max_draft_tokens > 0");
+            if (!options.draft_model.empty())
+                throw std::invalid_argument("Options::mtp and Options::draft_model are mutually exclusive");
             const auto type = options.prefill_precision == PrefillPrecision::FP16 ? GGML_TYPE_F16 : GGML_TYPE_BF16;
             const int dim = attention_dim(), padded = (c.context + 255) / 256 * 256;
             mtp_state.device_keys = ggml_new_tensor_3d(ctx, type, dim, padded, c.kv_heads);
             mtp_state.device_values = ggml_new_tensor_3d(ctx, type, dim, padded, c.kv_heads);
             mtp_backlog = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, c.hidden);
+        } else if (!options.draft_model.empty()) {
+            if (!spec_tokens) throw std::invalid_argument("Block drafter requires max_draft_tokens > 0");
+            if (options.cache_store.enabled())
+                throw std::invalid_argument("Cache store does not yet persist block-drafter KV caches");
+            drafter = std::make_unique<BlockDrafter>(options.draft_model, options, c, backend.get(),
+                model.at("token_embd.weight"), model.at("output.weight"));
+            const int cap = std::max({1, options.hybrid_batch_tokens, spec_tokens});
+            draft_capture = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, c.hidden,
+                int64_t(drafter->target_layers().size()), cap);
+        } else if (options.draft_type != DrafterType::Auto || options.draft_confidence_threshold != 0.0f) {
+            throw std::invalid_argument("draft_type / draft_confidence_threshold requires Options::draft_model");
         }
         last_logits = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, c.vocab);
         for (int i = 0; i < c.layers; ++i) {
@@ -1296,14 +1314,36 @@ struct Engine::Impl {
                                                     mm(g, p + "ffn.up", mixed.value)));
         return batch_combine(g, h, output, mixed.inject);
     }
-    void batch_ffn(ggml_tensor * batch, int layer) {
+    // Collapses residual branches [hidden, branches, count] to [hidden, count]
+    // (identity for Qwen35; uniform branch mean for Qwen4Exp hyper-connections).
+    ggml_tensor * collapse_branches(Graph & g, ggml_tensor * h, int count) {
+        if (c.branches == 1) return ggml_reshape_2d(g.c(), h, c.hidden, count);
+        auto * shaped = ggml_reshape_3d(g.c(), h, c.hidden, c.branches, count);
+        auto * acc = ggml_view_2d(g.c(), shaped, c.hidden, count, shaped->nb[2], 0);
+        for (int b = 1; b < c.branches; ++b)
+            acc = ggml_add(g.c(), acc, ggml_view_2d(g.c(), shaped, c.hidden, count,
+                                                    shaped->nb[2], size_t(b) * shaped->nb[1]));
+        return ggml_scale(g.c(), acc, 1.0f / float(c.branches));
+    }
+    void capture_draft_layer(Graph & g, int layer, ggml_tensor * h, int count, ggml_tensor * dst_buf, int first = 0) {
+        if (!drafter || !dst_buf) return;
+        const int slot = drafter->target_slot(layer);
+        if (slot < 0) return;
+        auto * feat = collapse_branches(g, h, count);
+        auto * dst = ggml_view_2d(g.c(), dst_buf, c.hidden, count, dst_buf->nb[2],
+            size_t(first) * dst_buf->nb[2] + size_t(slot) * dst_buf->nb[1]);
+        g.add(ggml_cpy(g.c(), feat, dst));
+    }
+    void batch_ffn(ggml_tensor * batch, int layer, ggml_tensor * draft_feats = nullptr) {
         prefill_memory->protect(layer, {model.group(layer, WeightPart::FeedForward)});
         const uint64_t expanded = c.experts ? uint64_t(c.expert_ffn)*c.experts_used+c.shared_ffn : c.ffn;
         chunks("prefill.ffn", layer, int(batch->ne[2]), sizeof(float)*(6*uint64_t(c.hidden)*c.branches+6*expanded),
                options.prefill_chunk_tokens, [&](int first, int count) {
             auto g = graph("prefill.ffn", layer, first);
             auto * h = token_range(g.c(), batch, first, count);
-            g.add(ggml_cpy(g.c(), build_batch_ffn(g, layer, h), h));
+            auto * out = build_batch_ffn(g, layer, h);
+            g.add(ggml_cpy(g.c(), out, h));
+            if (draft_feats) capture_draft_layer(g, layer, out, count, draft_feats, first);
             if (layer + 1 < c.layers && first+count == batch->ne[2]) g.before_compute = [this, layer] {
                 prefill_memory->prefetch({model.group(layer + 1, WeightPart::PLE), model.group(layer + 1, WeightPart::Attention)});
             };
@@ -1774,12 +1814,21 @@ struct Engine::Impl {
     }
     std::vector<int32_t> draft(int32_t token, int count) {
         if (failed) throw std::runtime_error("Previous execution failed; call reset() before drafting");
-        if (!mtp_backlog) throw std::logic_error("MTP drafting requires Options::mtp");
+        if (!mtp_backlog && !drafter) throw std::logic_error("Drafting requires Options::mtp or Options::draft_model");
         if (token < 0 || token >= c.vocab) throw std::out_of_range("Token ID outside vocabulary");
         if (count < 1 || count > options.max_draft_tokens) throw std::invalid_argument("Draft count must be within 1-max_draft_tokens");
         if (!position) throw std::logic_error("Consume at least one token before drafting");
         count = std::min(count, c.context - position - 1);
         if (count < 1) return {};
+        if (drafter) {
+            try {
+                weight("token_embd.weight");
+                weight("output.weight");
+                auto drafts = drafter->draft(token, count, stats, profiler);
+                ++stats.block_drafts;
+                return drafts;
+            } catch (...) { failed = true; throw; }
+        }
         try {
             mtp_next = position - 1; mtp_state.device_kv_size = mtp_next; // Redraft from the backlog row.
             ProfileScope scope(&profiler, "token", "mtp_draft", "mtp", position, -1, "CPU");
@@ -1882,6 +1931,7 @@ struct Engine::Impl {
                 mtp_state.device_kv_size = mtp_next;
                 mtp_drafted_for = -1;
             }
+            if (drafter) drafter->append_context(draft_capture, start, consumed, stats, profiler);
             captured_logits.clear();
             sequence.insert(sequence.end(), tokens.begin(), tokens.begin() + consumed);
             sequence_hash.resize(sequence.size());
@@ -1932,6 +1982,7 @@ struct Engine::Impl {
             h = shaped(sparse ? batch_combine(g, residual, projected, batch_view(g, batch_inject, n))
                               : ggml_add(g.c(), ggml_reshape_2d(g.c(), residual, c.hidden, n), projected));
             h = shaped(build_batch_ffn(g, finished, h));
+            capture_draft_layer(g, finished, h, n, draft_capture);
             g.mark(h, sparse ? "qsa.finish" : "full.finish", finished);
         }
         for (int layer = finished + 1; layer < c.layers; ++layer) {
@@ -1939,6 +1990,7 @@ struct Engine::Impl {
             if (c.is_recurrent(layer)) {
                 h = shaped(build_batch_gdn(g, layer, h, speculative));
                 h = shaped(build_batch_ffn(g, layer, h));
+                capture_draft_layer(g, layer, h, n, draft_capture);
                 g.mark(h, "gdn", layer);
                 continue;
             }
@@ -2158,6 +2210,7 @@ struct Engine::Impl {
             }
             sampler->accept(token);
         }
+        if (drafter) drafter->append_context(draft_capture, position, n, stats, profiler);
         sequence.insert(sequence.end(), tokens.begin(), tokens.end());
         commit_hashes(n);
         position += n; stats.prefill_tokens += uint64_t(n);
@@ -2237,6 +2290,9 @@ struct Engine::Impl {
                 PrefillTensorStorage activations(memory, prefill_backend.get());
                 auto * batch = activations.tensor(GGML_TYPE_F32, c.hidden, c.branches, count);
                 auto * finite_flag = activations.tensor(GGML_TYPE_F32, 1);
+                ggml_tensor * draft_feats = drafter
+                    ? activations.tensor(GGML_TYPE_F32, c.hidden, int64_t(drafter->target_layers().size()), count)
+                    : nullptr;
                 activations.allocate();
                 chunks("prefill.embedding", -1, count, sizeof(float)*uint64_t(c.hidden)*(2*c.branches+1),
                        options.prefill_chunk_tokens, [&](int first, int n) {
@@ -2250,7 +2306,7 @@ struct Engine::Impl {
                     if (states[layer].ple) batch_ple(batch, layer, tokens);
                     if (c.is_recurrent(layer)) batch_gdn(batch, layer);
                     else batch_attention(batch, layer, exporter.get(), result, capture);
-                    batch_ffn(batch, layer);
+                    batch_ffn(batch, layer, draft_feats);
                     ++stats.prefill_layers;
                 }
                 memory.protect(c.layers, {model.group(c.layers, WeightPart::Head)});
@@ -2289,6 +2345,10 @@ struct Engine::Impl {
                     if (capture) result.back().logits = g.get<float>(last_logits);
                 }
                 if (mtp_backlog) prefill_mtp(batch, tokens);
+                if (drafter) {
+                    ggml_backend_synchronize(prefill_backend.get());
+                    drafter->append_context(draft_feats, position, count, stats, profiler);
+                }
                 if (exporter) exporter->finish();
             }
             memory.reclaim_completed = {}; memory.wait_transfers = {};
@@ -2485,12 +2545,18 @@ struct Engine::Impl {
             auto * projected = mm(g, p + "attn.out", attended);
             auto * residual = sparse ? combine(g, hidden, projected, s.inject) : ggml_add(g.c(), hidden, projected);
             h = ffn(g, residual, p);
+            capture_draft_layer(g, finished, h, 1, draft_capture);
             g.mark(h, sparse ? "qsa.finish" : "full.finish", finished);
         }
         for (int layer = finished + 1; layer < c.layers; ++layer) {
             auto & s = states[layer];
             if (s.ple) { h = build_ple(g, layer, token, h); g.mark(h, "ple", layer); }
-            if (c.is_recurrent(layer)) { h = build_linear(g, layer, h); g.mark(h, "gdn", layer); continue; }
+            if (c.is_recurrent(layer)) {
+                h = build_linear(g, layer, h);
+                capture_draft_layer(g, layer, h, 1, draft_capture);
+                g.mark(h, "gdn", layer);
+                continue;
+            }
             seg.sparse = c.architecture == Architecture::Qwen4Exp;
             auto prepared = seg.sparse ? sparse_prepare(g, layer, h) : full_prepare(g, layer, h);
             // The attention residual input outlives this graph.
@@ -2582,6 +2648,7 @@ struct Engine::Impl {
         if (!std::isfinite(head.g->get<float>(head.finite)[0]) ||
             !std::all_of(step.logits.begin(), step.logits.end(), [](float f) { return std::isfinite(f); }))
             throw std::runtime_error("Non-finite logits");
+        if (drafter) drafter->append_context(draft_capture, position, 1, stats, profiler);
         captured_logits = step.logits;
     }
     // CPU attention for the layer whose projections end seg.
@@ -2675,6 +2742,7 @@ struct Engine::Impl {
         if ((seg.finite && !std::isfinite(seg.g->get<float>(seg.finite)[0])) ||
             !std::all_of(step.logits.begin(), step.logits.end(), [](float f) { return std::isfinite(f); }))
             throw std::runtime_error("Non-finite logits");
+        if (drafter) drafter->append_context(draft_capture, position, 1, stats, profiler);
         captured_logits = step.logits;
     }
     Step decode(int32_t token, bool capture_logits) {
@@ -2873,6 +2941,7 @@ struct Engine::Impl {
         mtp_next = checkpoint ? checkpoint->mtp_next : 0;
         mtp_drafted_for = checkpoint ? checkpoint->mtp_drafted_for : -1;
         mtp_state.device_kv_size = mtp_next;
+        if (drafter) drafter->truncate(target);
         position = target;
         while (!checkpoints.empty() && checkpoints.back().position > target) checkpoints.pop_back();
         update_checkpoint_bytes();
@@ -3327,6 +3396,7 @@ struct Engine::Impl {
         state("mtp.kv_cache.k", "kv_cache", "mtp.attention", mtp_state.device_keys, "mtp");
         state("mtp.kv_cache.v", "kv_cache", "mtp.attention", mtp_state.device_values, "mtp");
         state("mtp.backlog", "state", "mtp.attention", mtp_backlog, "mtp");
+        if (drafter) drafter->placements(out);
         if (vision) vision->placements(out);
         return out;
     }
@@ -3342,6 +3412,7 @@ struct Engine::Impl {
             s.device_kv_size = 0;
         }
         mtp_state.device_kv_size = 0; mtp_next = 0; mtp_drafted_for = -1;
+        if (drafter) drafter->reset();
         if (kv_token_ids) {
             std::vector<int32_t> ids(c.context); std::iota(ids.begin(), ids.end(), 0);
             ggml_backend_tensor_set(kv_token_ids, ids.data(), 0, ids.size()*sizeof(int32_t));
@@ -3429,6 +3500,8 @@ std::vector<TensorPlacement> Engine::tensor_placements() const { return impl_->t
 const std::vector<int32_t> & Engine::tokens() const { return impl_->sequence; }
 std::vector<int32_t> Engine::verify(int32_t token, const std::vector<int32_t> & drafts) { return impl_->verify(token, drafts); }
 std::vector<int32_t> Engine::draft(int32_t token, int count) { return impl_->draft(token, count); }
+bool Engine::has_drafter() const { return impl_->drafter != nullptr; }
+DrafterInfo Engine::drafter_info() const { return impl_->drafter ? impl_->drafter->info() : DrafterInfo{}; }
 void Engine::reset() { impl_->reset(); }
 const Config & Engine::config() const { return impl_->c; }
 const Statistics & Engine::statistics() const { return impl_->stats; }

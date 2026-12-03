@@ -170,6 +170,7 @@ class Qwen35Reference:
     def decode(self, token):
         h = self.weight("token_embd.weight")[token].copy()
         selections = []
+        self.layer_hidden = []
         for i, state in enumerate(self.states):
             p = f"blk.{i}."
             x = self.norm(h, p+"attn_norm.weight")
@@ -179,6 +180,7 @@ class Qwen35Reference:
                 selections.append(dict(layer=i, tokens=list(range(self.position+1))))
             x = self.norm(h, p+"post_attention_norm.weight")
             h += self.mm(p+"ffn_down.weight", silu(self.mm(p+"ffn_gate.weight", x)) * self.mm(p+"ffn_up.weight", x))
+            self.layer_hidden.append(h.copy())
         self.position += 1
         output = "output.weight" if "output.weight" in self.tensors else "token_embd.weight"
         return self.mm(output, self.norm(h, "output_norm.weight")), selections
