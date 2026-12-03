@@ -1,0 +1,101 @@
+{
+  "version": 5,
+  "cmakeMinimumRequired": {
+    "major": 3,
+    "minor": 24,
+    "patch": 0
+  },
+  "configurePresets": [
+    {
+      "name": "dev-cuda",
+      "displayName": "CUDA development (Titan RTX / SM 7.5)",
+      "description": "Debuggable CUDA build with GPU prefill and optional persistent GPU KV/attention.",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/dev-cuda",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+        "CMAKE_EXPORT_COMPILE_COMMANDS": true,
+        "CMAKE_CUDA_ARCHITECTURES": "75",
+        "CMAKE_C_COMPILER_LAUNCHER": "ccache",
+        "CMAKE_CXX_COMPILER_LAUNCHER": "ccache",
+        "CMAKE_CUDA_COMPILER_LAUNCHER": "ccache",
+        "TIDAL_CUDA": true,
+        "BUILD_TESTING": true,
+        "GGML_NATIVE": false,
+        "GGML_CUDA_FA": true
+      }
+    },
+    {
+      "name": "dev-vulkan",
+      "displayName": "Vulkan development",
+      "description": "Debuggable Vulkan build; needs the Vulkan headers and loader, glslc and SPIRV-Headers.",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/dev-vulkan",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+        "CMAKE_EXPORT_COMPILE_COMMANDS": true,
+        "CMAKE_C_COMPILER_LAUNCHER": "ccache",
+        "CMAKE_CXX_COMPILER_LAUNCHER": "ccache",
+        "TIDAL_VULKAN": true,
+        "BUILD_TESTING": true,
+        "GGML_NATIVE": false
+      }
+    },
+    {
+      "name": "dev-cuda-vulkan",
+      "displayName": "CUDA and Vulkan development",
+      "description": "Both GPU backends in one build, selected at run time with --backend cuda|vulkan.",
+      "inherits": "dev-cuda",
+      "binaryDir": "${sourceDir}/build/dev-cuda-vulkan",
+      "cacheVariables": {
+        "TIDAL_VULKAN": true
+      }
+    }
+  ],
+  "buildPresets": [
+    {
+      "name": "dev-cuda",
+      "configurePreset": "dev-cuda"
+    },
+    {
+      "name": "dev-vulkan",
+      "configurePreset": "dev-vulkan"
+    },
+    {
+      "name": "dev-cuda-vulkan",
+      "configurePreset": "dev-cuda-vulkan"
+    }
+  ],
+  "testPresets": [
+    {
+      "name": "dev-cuda",
+      "configurePreset": "dev-cuda",
+      "output": {
+        "outputOnFailure": true
+      },
+      "execution": {
+        "noTestsAction": "error"
+      }
+    },
+    {
+      "name": "dev-vulkan",
+      "configurePreset": "dev-vulkan",
+      "output": {
+        "outputOnFailure": true
+      },
+      "execution": {
+        "noTestsAction": "error"
+      }
+    },
+    {
+      "name": "dev-cuda-vulkan",
+      "configurePreset": "dev-cuda-vulkan",
+      "output": {
+        "outputOnFailure": true
+      },
+      "execution": {
+        "noTestsAction": "error"
+      }
+    }
+  ]
+}
