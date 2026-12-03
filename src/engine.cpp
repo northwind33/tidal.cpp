@@ -106,7 +106,10 @@ public:
     // offset of a position view that is not aligned to its storage buffer.
     ggml_tensor * scalars = nullptr, * block_positions = nullptr;
     ggml_tensor * block_mask = nullptr;   // 0 for complete QSA blocks, -inf beyond
+    ggml_tensor * extra_input = nullptr;  // tail token indices for native top_k_mask
+    ggml_tensor * open_input = nullptr;   // -inf for complete QSA blocks, 0 beyond (composed mask)
     int qsa_padded = 0;                   // scored block count, fixed per graph
+    int qsa_complete = -1;                // complete block count last uploaded into block_mask/open_input
     ggml_tensor * input(ggml_type type, int64_t n) {
         auto * t = ggml_new_tensor_1d(c(), type, n);
         ggml_set_input(t);
@@ -610,7 +613,8 @@ struct Engine::Impl {
             // Every causal row has at most top_blocks complete blocks plus its
             // incomplete tail. This lets capable backends gather sparse KV.
             const int64_t bound = int64_t(c.top_blocks)*c.block_size+c.block_size-1;
-            ggml_flash_attn_ext_set_n_kv_max(result, int32_t(std::min<int64_t>(visible, bound)));
+            const int64_t limit = g.kv_padded ? g.kv_padded : visible;
+            ggml_flash_attn_ext_set_n_kv_max(result, int32_t(std::min<int64_t>(limit, bound)));
         }
         ggml_prec_set_acc(result, GGML_PREC_F32);
         ggml_set_name(result, ("blk."+std::to_string(g.layer)+".attention.flash").c_str());
@@ -628,16 +632,20 @@ struct Engine::Impl {
         auto * mask = g.mask_input && g.kv_padded == padded ? ggml_reshape_2d(g.c(), g.mask_input, padded, 1)
             : causal_mask(g, padded, 1, position);
         if (top && !native_top_k_mask()) {
-            // Every scored block is complete, so each pick is live.
-            mask = composed_top_k_mask(g, mask, top, nullptr, visible/c.block_size);
+            const int blocks = g.scalars ? g.qsa_padded : visible / c.block_size;
+            mask = composed_top_k_mask(g, mask, top, g.open_input, blocks);
         } else if (top) {
-            const int blocks = visible/c.block_size;
-            std::vector<int32_t> extra(c.block_size, -1);
-            for (int i=blocks*c.block_size; i<visible; ++i) extra[i-blocks*c.block_size] = i;
+            const int blocks = g.scalars ? g.qsa_padded : visible / c.block_size;
+            ggml_tensor * extra = g.extra_input;
+            if (!extra) {
+                std::vector<int32_t> tail(c.block_size, -1);
+                for (int i = blocks * c.block_size; i < visible; ++i) tail[i - blocks * c.block_size] = i;
+                extra = g.integers(tail);
+            }
             auto * mapping = ggml_view_2d(g.c(), kv_token_ids, c.block_size, blocks, c.block_size*sizeof(int32_t), 0);
             mask = ggml_top_k_mask(g.c(), mask, ggml_reshape_2d(g.c(), top, top->ne[0], 1),
                 ggml_reshape_2d(g.c(), scores, blocks, 1), mapping,
-                ggml_reshape_2d(g.c(), g.integers(extra), c.block_size, 1));
+                ggml_reshape_2d(g.c(), extra, c.block_size, 1));
         }
         auto * attended = flash_attention(g, q, s.device_keys, s.device_values, mask, 1, visible);
         attended = ggml_mul(g.c(), ggml_reshape_1d(g.c(), attended, c.q_heads*c.head_dim), ggml_sigmoid(g.c(), s.gate));
@@ -2201,11 +2209,16 @@ struct Engine::Impl {
     // One graph from embedding to logits. Builders chain activations instead of
     // round-tripping through the persistent hidden tensor between layers.
     void decode_single_graph(int32_t token) {
-        const int padded = (position+256)/256*256;
-        // Qwen3.5 topology depends only on the 256-token KV bucket; QSA and PLE
-        // graphs carry position-dependent structure and are rebuilt per token.
-        const bool reusable = c.architecture == Architecture::Qwen35 && c.ple.layers.empty();
-        const bool rebuild = !decode_graph || !reusable || decode_graph->kv_padded != padded;
+        const bool sparse = c.architecture == Architecture::Qwen4Exp;
+        const int visible = position + 1, padded = (visible + 255) / 256 * 256;
+        const int complete = sparse ? visible / c.block_size : 0;
+        const int capacity_blocks = sparse ? std::max(1, c.context / c.block_size) : 0;
+        const int qsa_padded = sparse && complete ? std::min(capacity_blocks, (complete + 255) / 256 * 256) : 0;
+        // Both Qwen3.5 and QSA reuse the decode graph across 256-token KV and
+        // 256-block QSA buckets; only PLE graphs carry position-dependent lookup structure.
+        const bool reusable = c.ple.layers.empty();
+        const bool rebuild = !decode_graph || !reusable || decode_graph->kv_padded != padded ||
+                             decode_graph->qsa_padded != qsa_padded;
         if (rebuild) {
             decode_graph.reset();
             decode_graph = std::make_unique<Graph>(backend.get(), stats, gpu, profiler, "decode", position, -1,
@@ -2213,11 +2226,24 @@ struct Engine::Impl {
             auto & g = *decode_graph;
             g.kv_padded = padded;
             g.token_input = g.input(GGML_TYPE_I32, 1);
-            g.position_input = g.input(GGML_TYPE_I32, 1);
+            if (reusable && sparse) {
+                g.scalars = g.input(GGML_TYPE_I32, 3);
+                g.position_input = ggml_view_1d(g.c(), g.scalars, 1, 0);
+                g.qsa_padded = qsa_padded;
+                if (qsa_padded > 0) {
+                    g.block_mask = g.input(GGML_TYPE_F32, qsa_padded);
+                    ggml_set_output(g.block_mask);
+                    if (native_top_k_mask()) g.extra_input = g.input(GGML_TYPE_I32, c.block_size);
+                    else { g.open_input = g.input(GGML_TYPE_F32, qsa_padded); ggml_set_output(g.open_input); }
+                }
+            } else {
+                g.position_input = g.input(GGML_TYPE_I32, 1);
+            }
             g.kv_row_input = g.input(GGML_TYPE_I64, 1);
-            // Qwen3.5 consumes the mask directly as F16; QSA derives its sparse
-            // mask from an F32 causal mask.
-            g.mask_input = g.input(reusable ? GGML_TYPE_F16 : GGML_TYPE_F32, padded);
+            // Qwen3.5 and native top_k_mask consume the F16 mask directly;
+            // composed_top_k_mask (Vulkan QSA) derives its mask in F32.
+            const bool f16_mask = !sparse || native_top_k_mask();
+            g.mask_input = g.input(f16_mask ? GGML_TYPE_F16 : GGML_TYPE_F32, padded);
             // Only one mask entry is updated per token, so the allocator must not
             // reuse this tensor's memory for intermediates after its last reader.
             ggml_set_output(g.mask_input);
@@ -2236,26 +2262,60 @@ struct Engine::Impl {
             g.add(ggml_cpy(g.c(), h, hidden));
             g.finite = ggml_sum(g.c(), ggml_sub(g.c(), logits, logits));
             g.output(g.finite);
+            if (reusable && !g.uploads.empty()) throw std::logic_error("Reusable decode graph has baked inputs");
             g.reserve();
             std::vector<float> mask(padded, -INFINITY);
-            std::fill(mask.begin(), mask.begin()+position+1, 0.0f);
+            std::fill(mask.begin(), mask.begin() + visible, 0.0f);
             if (g.mask_input->type == GGML_TYPE_F16) {
                 std::vector<ggml_fp16_t> half(mask.size());
                 ggml_fp32_to_fp16_row(mask.data(), half.data(), int64_t(mask.size()));
-                g.put(g.mask_input, half.data(), half.size()*sizeof(ggml_fp16_t));
+                g.put(g.mask_input, half.data(), half.size() * sizeof(ggml_fp16_t));
             } else {
-                g.put(g.mask_input, mask.data(), mask.size()*sizeof(float));
+                g.put(g.mask_input, mask.data(), mask.size() * sizeof(float));
             }
         } else {
-            const ggml_fp16_t unmasked = ggml_fp32_to_fp16(0.0f);
-            decode_graph->put_at(decode_graph->mask_input, &unmasked, size_t(position)*sizeof(unmasked), sizeof(unmasked));
+            if (decode_graph->mask_input->type == GGML_TYPE_F16) {
+                const ggml_fp16_t unmasked = ggml_fp32_to_fp16(0.0f);
+                decode_graph->put_at(decode_graph->mask_input, &unmasked, size_t(position) * sizeof(unmasked), sizeof(unmasked));
+            } else {
+                const float unmasked = 0.0f;
+                decode_graph->put_at(decode_graph->mask_input, &unmasked, size_t(position) * sizeof(unmasked), sizeof(unmasked));
+            }
         }
         auto & g = *decode_graph;
         const int64_t row = position;
         g.put(g.token_input, &token, sizeof(token));
-        const int32_t rope_position = rope_entry(position)[0];
-        g.put(g.position_input, &rope_position, sizeof(rope_position));
         g.put(g.kv_row_input, &row, sizeof(row));
+        if (g.scalars) {
+            const int32_t scalars[3] = {rope_entry(position)[0], position / c.block_size, position % c.block_size};
+            g.put(g.scalars, scalars, sizeof(scalars));
+            if (g.block_positions) {
+                const auto block = rope_entry(position / c.block_size * c.block_size);
+                const int32_t block_positions[4] = {block[0], block[1], block[2], block[0]};
+                g.put(g.block_positions, block_positions, sizeof(block_positions));
+            }
+            if (g.qsa_complete != complete) {
+                if (g.block_mask) {
+                    std::vector<float> bmask(size_t(qsa_padded), -INFINITY);
+                    std::fill(bmask.begin(), bmask.begin() + std::min(complete, qsa_padded), 0.0f);
+                    g.put(g.block_mask, bmask.data(), bmask.size() * sizeof(float));
+                }
+                if (g.open_input) {
+                    std::vector<float> open(size_t(qsa_padded), 0.0f);
+                    std::fill(open.begin(), open.begin() + std::min(complete, qsa_padded), -INFINITY);
+                    g.put(g.open_input, open.data(), open.size() * sizeof(float));
+                }
+                g.qsa_complete = complete;
+            }
+            if (g.extra_input) {
+                std::vector<int32_t> extra(size_t(c.block_size), -1);
+                for (int i = complete * c.block_size; i < visible; ++i) extra[size_t(i - complete * c.block_size)] = i;
+                g.put(g.extra_input, extra.data(), extra.size() * sizeof(int32_t));
+            }
+        } else {
+            const int32_t rope_position = rope_entry(position)[0];
+            g.put(g.position_input, &rope_position, sizeof(rope_position));
+        }
         g.run();
         if (!rebuild) ++stats.decode_graph_reuses;
         stats.gpu_attention_calls += rebuild ? 0 : uint64_t(std::count_if(states.begin(), states.end(),
