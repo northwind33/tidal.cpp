@@ -130,6 +130,7 @@ class SparseAttention {
 public:
     SparseAttention(int heads, int kv_heads, int dim, int capacity, int threads,
                     std::shared_ptr<WorkerPool> pool = nullptr, ggml_type type = GGML_TYPE_BF16);
+    void append(const float * key, const float * value);
     void append(const std::vector<float> & key, const std::vector<float> & value);
     // Appends rows already in the cache's 16-bit type(); FP16 rows holding
     // Inf/NaN (a device-side overflow) are rejected with std::overflow_error.
@@ -137,6 +138,10 @@ public:
     ggml_type type() const { return type_; }
     // Copies rows [first, first + count) out in token-major [token][kv_head][dim] order.
     void copy_rows(int first, int count, uint16_t * key, uint16_t * value) const;
+    std::vector<float> attend(const float * query,
+                              const std::vector<int32_t> & selected, Profiler * profiler = nullptr,
+                              int position = -1, int layer = -1,
+                              const std::string & phase = "qsa.attention") const;
     std::vector<float> attend(const std::vector<float> & query,
                               const std::vector<int32_t> & selected, Profiler * profiler = nullptr,
                               int position = -1, int layer = -1,

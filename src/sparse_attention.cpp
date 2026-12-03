@@ -346,9 +346,8 @@ SparseAttention::SparseAttention(int heads, int kv_heads, int dim, int capacity,
     values_.resize(keys_.size());
 }
 
-void SparseAttention::append(const std::vector<float> & key, const std::vector<float> & value) {
+void SparseAttention::append(const float * key, const float * value) {
     const auto width = size_t(kv_heads_) * dim_;
-    if (key.size() != width || value.size() != width) throw std::invalid_argument("Wrong KV width");
     if (size_ >= capacity_) throw std::out_of_range("CPU KV cache is full");
     thread_local std::vector<uint16_t> k, v;
     k.resize(width); v.resize(width);
@@ -358,13 +357,19 @@ void SparseAttention::append(const std::vector<float> & key, const std::vector<f
             if (!(std::abs(key[i]) <= fp16_max) || !(std::abs(value[i]) <= fp16_max))
                 throw std::overflow_error("KV value " + std::to_string(std::abs(key[i]) <= fp16_max ? value[i] : key[i]) +
                                           " is outside the FP16 range");
-        ggml_fp32_to_fp16_row(key.data(), reinterpret_cast<ggml_fp16_t *>(k.data()), int64_t(width));
-        ggml_fp32_to_fp16_row(value.data(), reinterpret_cast<ggml_fp16_t *>(v.data()), int64_t(width));
+        ggml_fp32_to_fp16_row(key, reinterpret_cast<ggml_fp16_t *>(k.data()), int64_t(width));
+        ggml_fp32_to_fp16_row(value, reinterpret_cast<ggml_fp16_t *>(v.data()), int64_t(width));
     } else {
-        ggml_fp32_to_bf16_row_ref(key.data(), reinterpret_cast<ggml_bf16_t *>(k.data()), int64_t(width));
-        ggml_fp32_to_bf16_row_ref(value.data(), reinterpret_cast<ggml_bf16_t *>(v.data()), int64_t(width));
+        ggml_fp32_to_bf16_row_ref(key, reinterpret_cast<ggml_bf16_t *>(k.data()), int64_t(width));
+        ggml_fp32_to_bf16_row_ref(value, reinterpret_cast<ggml_bf16_t *>(v.data()), int64_t(width));
     }
     store(k.data(), v.data(), 1);
+}
+
+void SparseAttention::append(const std::vector<float> & key, const std::vector<float> & value) {
+    const auto width = size_t(kv_heads_) * dim_;
+    if (key.size() != width || value.size() != width) throw std::invalid_argument("Wrong KV width");
+    append(key.data(), value.data());
 }
 
 // Inputs are token-major rows [token][kv_head][dim]; the cache is head-major
@@ -405,7 +410,15 @@ void SparseAttention::append_raw(const uint16_t * key, const uint16_t * value, i
 std::vector<float> SparseAttention::attend(const std::vector<float> & query,
                                          const std::vector<int32_t> & selected, Profiler * profiler,
                                          int position, int layer, const std::string & phase) const {
-    if (query.size() != size_t(heads_) * dim_ || selected.empty())
+    if (query.size() != size_t(heads_) * dim_)
+        throw std::invalid_argument("Wrong query width or empty attention selection");
+    return attend(query.data(), selected, profiler, position, layer, phase);
+}
+
+std::vector<float> SparseAttention::attend(const float * query,
+                                         const std::vector<int32_t> & selected, Profiler * profiler,
+                                         int position, int layer, const std::string & phase) const {
+    if (!query || selected.empty())
         throw std::invalid_argument("Wrong query width or empty attention selection");
     int previous = -1;
     for (auto token : selected) {
@@ -444,7 +457,7 @@ std::vector<float> SparseAttention::attend(const std::vector<float> & query,
                 const size_t offset = row_offset(g, selected[first + i]);
                 krows[i] = keys_.data() + offset; vrows[i] = values_.data() + offset;
             }
-            (f16 ? tiled_task<true> : tiled_task<false>)(query.data() + size_t(g) * group * dim_, group, dim_, krows.data(), vrows.data(),
+            (f16 ? tiled_task<true> : tiled_task<false>)(query + size_t(g) * group * dim_, group, dim_, krows.data(), vrows.data(),
                 int(count), partial.data() + size_t(t) * stride, profiler, phase, position, layer, g * group);
         };
         ProfileScope dispatch(profiler, "host", "worker_dispatch", phase, position, layer, "CPU");
@@ -455,7 +468,7 @@ std::vector<float> SparseAttention::attend(const std::vector<float> & query,
     auto task = [&](int t) {
         const int g = t / chunks, c = t % chunks;
         const int64_t first = n * c / chunks, last = n * (c + 1) / chunks, count = last - first;
-        const float * q = query.data() + size_t(g) * group * dim_;
+        const float * q = query + size_t(g) * group * dim_;
         thread_local std::vector<float> scores;
         scores.resize(size_t(count) * group);
         ProfileScope qk(profiler, "cpu_head", "qk", phase, position, layer, "CPU", g * group);
@@ -488,7 +501,7 @@ std::vector<float> SparseAttention::attend(const std::vector<float> & query,
     ProfileScope dispatch(profiler, "host", "worker_dispatch", phase, position, layer, "CPU");
     pool_->run(tasks, task);
     }
-    std::vector<float> result(query.size());
+    std::vector<float> result(size_t(heads_) * dim_);
     for (int g = 0; g < kv_heads_; ++g)
         for (int r = 0; r < group; ++r) {
             float maximum = -std::numeric_limits<float>::infinity(), denominator = 0;
@@ -518,8 +531,7 @@ std::vector<float> SparseAttention::attend_batch(const std::vector<float> & quer
         std::vector<float> result;
         result.reserve(width * n);
         for (int i = 0; i < n; ++i) {
-            const std::vector<float> query(queries.begin() + i * width, queries.begin() + (i + 1) * width);
-            const auto out = attend(query, selections[i], profiler, position + i, layer, phase);
+            const auto out = attend(queries.data() + i * width, selections[i], profiler, position + i, layer, phase);
             result.insert(result.end(), out.begin(), out.end());
         }
         return result;

@@ -2602,19 +2602,17 @@ struct Engine::Impl {
         const auto packed = seg.g->get<float>(seg.qkv);
         const size_t qn = size_t(c.q_heads) * c.head_dim, kn = size_t(c.kv_heads) * c.head_dim;
         const char * phase = seg.sparse ? "qsa.attention" : "full.attention";
-        std::vector<float> queries(packed.begin(), packed.begin() + qn), keys(packed.begin() + qn, packed.begin() + qn + kn),
-            values(packed.begin() + qn + kn, packed.end());
         auto start = Clock::now();
         ProfileScope append(&profiler, "cpu", "kv_append_bf16", phase, position, layer, "CPU");
-        append.event.bytes = (keys.size() + values.size()) * sizeof(uint16_t);
-        try { s.attention->append(keys, values); }
+        append.event.bytes = 2 * kn * sizeof(uint16_t);
+        try { s.attention->append(packed.data() + qn, packed.data() + qn + kn); }
         catch (const std::overflow_error & error) {
             throw std::overflow_error(std::string(error.what()) + " in layer " + std::to_string(layer) + " at position " +
                 std::to_string(position) + "; use --cpu-kv-precision bf16 for this model");
         }
         append.finish();
         ProfileScope attention_scope(&profiler, "cpu", seg.sparse ? "sparse_attention" : "full_attention", phase, position, layer, "CPU");
-        auto output = s.attention->attend(queries, selected, &profiler, position, layer, phase);
+        auto output = s.attention->attend(packed.data(), selected, &profiler, position, layer, phase);
         attention_scope.finish();
         stats.attention_ms += elapsed(start);
         ++(seg.sparse ? stats.sparse_attention_calls : stats.full_attention_calls);
@@ -2652,19 +2650,17 @@ struct Engine::Impl {
             const auto packed = seg.g->get<float>(seg.qkv);
             const size_t qn = size_t(c.q_heads) * c.head_dim, kn = size_t(c.kv_heads) * c.head_dim;
             const char * phase = seg.sparse ? "qsa.attention" : "full.attention";
-            std::vector<float> queries(packed.begin(), packed.begin() + qn), keys(packed.begin() + qn, packed.begin() + qn + kn),
-                values(packed.begin() + qn + kn, packed.end());
             auto start = Clock::now();
             ProfileScope append(&profiler, "cpu", "kv_append_bf16", phase, position, layer, "CPU");
-            append.event.bytes = (keys.size() + values.size()) * sizeof(ggml_bf16_t);
-            try { s.attention->append(keys, values); }
+            append.event.bytes = 2 * kn * sizeof(ggml_bf16_t);
+            try { s.attention->append(packed.data() + qn, packed.data() + qn + kn); }
             catch (const std::overflow_error & error) {
                 throw std::overflow_error(std::string(error.what()) + " in layer " + std::to_string(layer) + " at position " +
                     std::to_string(position) + "; use --cpu-kv-precision bf16 for this model");
             }
             append.finish();
             ProfileScope attention_scope(&profiler, "cpu", seg.sparse ? "sparse_attention" : "full_attention", phase, position, layer, "CPU");
-            auto output = s.attention->attend(queries, selected, &profiler, position, layer, phase);
+            auto output = s.attention->attend(packed.data(), selected, &profiler, position, layer, phase);
             attention_scope.finish();
             stats.attention_ms += elapsed(start);
             ++(seg.sparse ? stats.sparse_attention_calls : stats.full_attention_calls);

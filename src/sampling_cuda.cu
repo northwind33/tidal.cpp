@@ -26,6 +26,7 @@ __global__ void update_counts(int * counts, const CountUpdate * updates, int n) 
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) counts[updates[i].token] = updates[i].count;
 }
+template<bool WriteArrays, bool ApplyPenalties>
 __global__ void prepare(const float * logits, const int * counts, float * scores, int * ids,
                         int n, float repeat, float frequency, float presence, SamplingResult * result,
                         Best * blocks) {
@@ -34,16 +35,20 @@ __global__ void prepare(const float * logits, const int * counts, float * scores
     if (i < n) {
         float value = logits[i];
         bool invalid = !isfinite(value);
-        if (counts[i]) {
-            value = value > 0 ? value / repeat : value * repeat;
-            value -= presence;
-            value -= frequency * float(counts[i]);
+        if constexpr (ApplyPenalties) {
+            const int count = counts[i];
+            if (count) {
+                value = value > 0 ? value / repeat : value * repeat;
+                value -= presence;
+                value -= frequency * float(count);
+            }
+            invalid |= !isfinite(value);
         }
-        invalid |= !isfinite(value);
         if (invalid) { atomicExch(&result->invalid, 1); value = 0; }
         // Canonicalize signed zero so stable radix order agrees with CPU ties.
         if (value == 0) value = 0;
-        scores[i] = value; ids[i] = i; best = {value, i};
+        if constexpr (WriteArrays) { scores[i] = value; ids[i] = i; }
+        best = {value, i};
     }
     __shared__ Best candidates[threads];
     candidates[threadIdx.x] = best;
@@ -170,8 +175,24 @@ public:
         stage("penalties", hook, [&] {
             check(cudaMemsetAsync(result_.ptr, 0, sizeof(SamplingResult), stream_));
             if (!updates.empty()) update_counts<<<(updates.size() + threads - 1) / threads, threads, 0, stream_>>>(counts_.ptr, updates_.ptr, int(updates.size()));
-            prepare<<<blocks_, threads, 0, stream_>>>(static_cast<const float *>(logits->data), counts_.ptr, scores_.ptr, ids_.ptr, vocab_, config.repeat_penalty,
-                                                   config.frequency_penalty, config.presence_penalty, result_.ptr, blocks.ptr);
+            const bool write_arrays = config.temperature > 0;
+            const bool apply_penalties = config.repeat_penalty != 1.0f || config.frequency_penalty != 0.0f || config.presence_penalty != 0.0f;
+            auto * logits_ptr = static_cast<const float *>(logits->data);
+            if (write_arrays) {
+                if (apply_penalties)
+                    prepare<true, true><<<blocks_, threads, 0, stream_>>>(logits_ptr, counts_.ptr, scores_.ptr, ids_.ptr, vocab_,
+                        config.repeat_penalty, config.frequency_penalty, config.presence_penalty, result_.ptr, blocks.ptr);
+                else
+                    prepare<true, false><<<blocks_, threads, 0, stream_>>>(logits_ptr, counts_.ptr, scores_.ptr, ids_.ptr, vocab_,
+                        config.repeat_penalty, config.frequency_penalty, config.presence_penalty, result_.ptr, blocks.ptr);
+            } else {
+                if (apply_penalties)
+                    prepare<false, true><<<blocks_, threads, 0, stream_>>>(logits_ptr, counts_.ptr, scores_.ptr, ids_.ptr, vocab_,
+                        config.repeat_penalty, config.frequency_penalty, config.presence_penalty, result_.ptr, blocks.ptr);
+                else
+                    prepare<false, false><<<blocks_, threads, 0, stream_>>>(logits_ptr, counts_.ptr, scores_.ptr, ids_.ptr, vocab_,
+                        config.repeat_penalty, config.frequency_penalty, config.presence_penalty, result_.ptr, blocks.ptr);
+            }
         });
         if (config.temperature == 0) {
             stage("argmax", hook, [&] { greedy<<<1, threads, 0, stream_>>>(blocks.ptr, blocks_, result_.ptr); });
