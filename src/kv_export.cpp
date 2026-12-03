@@ -16,12 +16,12 @@ KVExporter::~KVExporter() {
     for (auto & p : pending_) if (p.work.valid()) p.work.wait();
 }
 void KVExporter::finish_front() {
-    auto & item = pending_.front();
-    try {
-        const double ms = item.work.get();
-        stats_.transfer_ms += ms;
-    } catch (...) { pending_.pop_front(); throw; }
+    auto item = std::move(pending_.front());
     pending_.pop_front();
+    const double ms = item.work.get();
+    stats_.transfer_ms += ms;
+    if (item.staging && staging_pool_.size() < 2)
+        staging_pool_.emplace_back(item.staging_bytes, std::move(item.staging));
 }
 void KVExporter::reap() {
     while (!pending_.empty() && pending_.front().work.wait_for(std::chrono::seconds(0)) == std::future_status::ready)
@@ -41,9 +41,22 @@ void KVExporter::enqueue(std::shared_ptr<void> owner, ggml_tensor * keys, ggml_t
     const size_t row_bytes = size_t(keys->ne[0]) * sizeof(uint16_t);
     const int chunk_rows = int(std::min<size_t>(size_t(count), std::max<size_t>(1, (32ull * 1024 * 1024) / row_bytes)));
     const size_t half_bytes = size_t(chunk_rows) * row_bytes;
+    const size_t needed_bytes = 2 * half_bytes;
     Pending item;
     item.source_owner = std::move(owner);
-    item.staging.reset(ggml_backend_buft_alloc_buffer(host_type_, 2 * half_bytes));
+    for (auto it = staging_pool_.begin(); it != staging_pool_.end(); ++it) {
+        if (it->first >= needed_bytes) {
+            item.staging_bytes = it->first;
+            item.staging = std::move(it->second);
+            staging_pool_.erase(it);
+            break;
+        }
+    }
+    if (!item.staging) {
+        if (!staging_pool_.empty()) staging_pool_.pop_back();
+        item.staging.reset(ggml_backend_buft_alloc_buffer(host_type_, needed_bytes));
+        item.staging_bytes = needed_bytes;
+    }
     if (!item.staging || ggml_backend_buffer_get_type(item.staging.get()) != host_type_)
         throw std::runtime_error("Pinned host memory is required for asynchronous KV export");
     auto * host = static_cast<char *>(ggml_backend_buffer_get_base(item.staging.get()));

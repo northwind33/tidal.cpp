@@ -1173,17 +1173,32 @@ struct Engine::Impl {
     }
     Mixed batch_mix(Graph & g, ggml_tensor * h, const std::string & p, bool inject = true) {
         const int64_t count = h->ne[2];
-        auto * flat = ggml_reshape_2d(g.c(), norm(g, h, p + ".norm"), c.hidden * c.branches, count);
-        auto * low = ggml_silu(g.c(), ggml_scale(g.c(), mm(g, p + ".down", flat), 1.0f / c.branches));
+        const auto scaled = hc_norm_scaled.find(p + ".norm");
+        const bool folded = scaled != hc_norm_scaled.end();
+        ggml_tensor * x;
+        if (folded) {
+            auto * rms = ggml_rms_norm(g.c(), h, c.eps);
+            ggml_set_name(rms, (p + ".norm.rms").c_str());
+            x = ggml_mul(g.c(), rms, scaled->second);
+            ggml_set_name(x, (p + ".norm").c_str());
+        } else {
+            x = norm(g, h, p + ".norm");
+        }
+        auto * flat = ggml_reshape_2d(g.c(), x, c.hidden * c.branches, count);
+        auto * down = mm(g, p + ".down", flat);
+        auto * low = ggml_silu(g.c(), folded ? down : ggml_scale(g.c(), down, 1.0f / c.branches));
         auto * gates = ggml_sigmoid(g.c(), mm(g, p + ".up", low));
         auto * gated = ggml_mul(g.c(), flat, gates);
         auto * result = ggml_view_2d(g.c(), gated, c.hidden, count, gated->nb[1], 0);
         for (int branch = 1; branch < c.branches; ++branch)
             result = ggml_add(g.c(), result, ggml_view_2d(g.c(), gated, c.hidden, count,
                                                        gated->nb[1], size_t(branch) * c.hidden * sizeof(float)));
-        result = ggml_scale(g.c(), result, 1.0f / c.branches);
-        auto * injection = inject ? ggml_scale(g.c(), ggml_sigmoid(g.c(),
-            ggml_scale(g.c(), mm(g, p + ".inject", flat), 1.0f / c.branches)), 2.0f) : nullptr;
+        if (!folded) result = ggml_scale(g.c(), result, 1.0f / c.branches);
+        ggml_tensor * injection = nullptr;
+        if (inject) {
+            auto * logits = mm(g, p + ".inject", flat);
+            injection = ggml_scale(g.c(), ggml_sigmoid(g.c(), folded ? logits : ggml_scale(g.c(), logits, 1.0f / c.branches)), 2.0f);
+        }
         return {result, injection};
     }
     ggml_tensor * batch_combine(Graph & g, ggml_tensor * h, ggml_tensor * out, ggml_tensor * injection) {

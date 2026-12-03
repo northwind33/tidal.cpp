@@ -3,6 +3,8 @@
 #include "profiler.hpp"
 #include <deque>
 #include <mutex>
+#include <utility>
+#include <vector>
 
 namespace tidal {
 // Source lifetimes stay on the calling thread: releasing a completed item may
@@ -11,6 +13,7 @@ class KVExporter {
     struct Pending {
         std::shared_ptr<void> source_owner;
         Buffer staging{nullptr, ggml_backend_buffer_free};
+        size_t staging_bytes = 0;
         std::future<double> work;
     };
     Backend transfer_{nullptr, ggml_backend_free};
@@ -18,6 +21,7 @@ class KVExporter {
     Statistics & stats_;
     Profiler & profiler_;
     std::deque<Pending> pending_;
+    std::vector<std::pair<size_t, Buffer>> staging_pool_;
     std::mutex stream_mutex_;
     void finish_front();
 public:
