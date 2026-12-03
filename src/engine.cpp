@@ -299,6 +299,8 @@ struct Engine::Impl {
     // Decode-only -exp(A_log) per qwen4exp GDN layer, a constant otherwise
     // recomputed (EXP + NEG) for every token.
     std::map<int, ggml_tensor *> gdn_neg_exp_a;
+    // Constant 1/sqrt(index_dim) weights and zero FP16 mask for ggml_lightning_indexer.
+    ggml_tensor * index_weights = nullptr, * index_zero_mask = nullptr;
     std::vector<LayerState> states;
     // Hybrid batches: residual input, attention gates and HC injections of the
     // attention layer in flight, for up to options.hybrid_batch_tokens tokens.
@@ -467,12 +469,17 @@ struct Engine::Impl {
                 hc_norm_scaled[n] = ggml_new_tensor(ctx, GGML_TYPE_F32, GGML_MAX_DIMS, w->ne);
             }
         }
-        if (c.architecture == Architecture::Qwen4Exp)
+        if (c.architecture == Architecture::Qwen4Exp) {
             for (int l = 0; l < c.layers; ++l) {
                 if (!c.is_recurrent(l)) continue;
                 auto * w = model.at("blk." + std::to_string(l) + ".gdn.a_log");
                 if (w->type == GGML_TYPE_F32) gdn_neg_exp_a[l] = ggml_new_tensor(ctx, GGML_TYPE_F32, GGML_MAX_DIMS, w->ne);
             }
+            if (native_lightning_indexer()) {
+                index_weights = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, c.index_heads, 1);
+                index_zero_mask = ggml_new_tensor_1d(ctx, GGML_TYPE_F16, (c.context + c.block_size - 1) / c.block_size);
+            }
+        }
         state_buffer.reset(ggml_backend_alloc_ctx_tensors(ctx, backend.get()));
         if (!state_buffer) throw std::runtime_error("State allocation failed");
 
@@ -568,6 +575,25 @@ struct Engine::Impl {
         }
         return top_k_mask_probe == 1;
     }
+    // Whether the GPU backend supports fused BF16 LIGHTNING_INDEXER for this QSA shape.
+    int lightning_indexer_probe = -1;
+    bool native_lightning_indexer() {
+        if (lightning_indexer_probe < 0) {
+            if (!gpu || c.architecture != Architecture::Qwen4Exp || c.index_dim <= 0 || c.index_heads <= 0) {
+                lightning_indexer_probe = 0;
+            } else {
+                auto probe = context(64 * 1024);
+                auto * ctx = probe.get();
+                auto * op = ggml_lightning_indexer(ctx,
+                    ggml_new_tensor_4d(ctx, GGML_TYPE_F32, c.index_dim, c.index_heads, 1, 1),
+                    ggml_new_tensor_4d(ctx, GGML_TYPE_BF16, c.index_dim, 1, 1, 1),
+                    ggml_new_tensor_4d(ctx, GGML_TYPE_F32, c.index_heads, 1, 1, 1),
+                    ggml_new_tensor_4d(ctx, GGML_TYPE_F16, 1, 1, 1, 1));
+                lightning_indexer_probe = ggml_backend_supports_op(backend.get(), op) ? 1 : 0;
+            }
+        }
+        return lightning_indexer_probe == 1;
+    }
     // The sparse QSA mask for backends without TOP_K_MASK (Vulkan), composed on
     // the device. `mask` is the causal mask [n_kv, rows] and `top` [k, rows] the
     // picked blocks of each row. `open` [blocks, rows] is 0 for the blocks a row
@@ -615,7 +641,7 @@ struct Engine::Impl {
         };
         auto * result = ggml_flash_attn_ext(g.c(), q, prefix(keys), prefix(values), mask,
             1.0f/std::sqrt(float(c.head_dim)), 0, 0);
-        if (options.kv_placement == KVPlacement::GPU && c.architecture == Architecture::Qwen4Exp) {
+        if (c.architecture == Architecture::Qwen4Exp) {
             // Every causal row has at most top_blocks complete blocks plus its
             // incomplete tail. This lets capable backends gather sparse KV.
             const int64_t bound = int64_t(c.top_blocks)*c.block_size+c.block_size-1;
@@ -740,6 +766,10 @@ struct Engine::Impl {
     }
     // The state buffer is cleared by reset(), so derived constants are rebuilt there.
     void refresh_derived_weights() {
+        if (index_weights) {
+            const std::vector<float> weights(size_t(c.index_heads), 1.0f / std::sqrt(float(c.index_dim)));
+            ggml_backend_tensor_set(index_weights, weights.data(), 0, weights.size() * sizeof(float));
+        }
         if (hc_norm_scaled.empty() && gdn_neg_exp_a.empty()) return;
         Graph g(backend.get(), stats, gpu, profiler, "init.derived", 0, -1, nullptr, nullptr, 4096);
         for (const auto & [n, t] : hc_norm_scaled) g.add(ggml_cpy(g.c(), ggml_scale(g.c(), weight(n), 1.0f / c.branches), t));
@@ -1005,14 +1035,20 @@ struct Engine::Impl {
             ggml_tensor * top = nullptr, * scores = nullptr;
             if (g.qsa_padded > 0) {
                 auto * cache = ggml_view_2d(g.c(), s.index_cache, c.index_dim, g.qsa_padded, s.index_cache->nb[1], 0);
-                scores = ggml_mul_mat(g.c(), ggml_cast(g.c(), cache, GGML_TYPE_F32),
-                                      ggml_reshape_2d(g.c(), iq, c.index_dim, c.index_heads));
-                ggml_prec_set_acc(scores, GGML_PREC_F32);
-                ggml_set_name(scores, (p + "index.scores").c_str());
-                scores = ggml_relu(g.c(), scores);
-                scores = ggml_sum_rows(g.c(), ggml_cont(g.c(), ggml_transpose(g.c(), scores)));
-                scores = ggml_scale(g.c(), ggml_reshape_1d(g.c(), scores, g.qsa_padded), 1.0f / std::sqrt(float(c.index_dim)));
-                scores = ggml_add(g.c(), scores, g.block_mask);   // x + 0 == x for complete blocks
+                if (native_lightning_indexer()) {
+                    scores = ggml_reshape_1d(g.c(), ggml_lightning_indexer(g.c(), iq,
+                        ggml_reshape_3d(g.c(), cache, c.index_dim, 1, g.qsa_padded), index_weights, g.block_mask), g.qsa_padded);
+                    ggml_set_name(scores, (p + "index.scores").c_str());
+                } else {
+                    scores = ggml_mul_mat(g.c(), ggml_cast(g.c(), cache, GGML_TYPE_F32),
+                                          ggml_reshape_2d(g.c(), iq, c.index_dim, c.index_heads));
+                    ggml_prec_set_acc(scores, GGML_PREC_F32);
+                    ggml_set_name(scores, (p + "index.scores").c_str());
+                    scores = ggml_relu(g.c(), scores);
+                    scores = ggml_sum_rows(g.c(), ggml_cont(g.c(), ggml_transpose(g.c(), scores)));
+                    scores = ggml_scale(g.c(), ggml_reshape_1d(g.c(), scores, g.qsa_padded), 1.0f / std::sqrt(float(c.index_dim)));
+                    scores = ggml_add(g.c(), scores, g.block_mask);   // x + 0 == x for complete blocks
+                }
                 top = ggml_cont(g.c(), ggml_top_k(g.c(), scores, std::min(c.top_blocks, g.qsa_padded)));
                 ggml_set_name(top, (p + "index.top_k").c_str());
                 g.add(top);
@@ -1037,15 +1073,22 @@ struct Engine::Impl {
         ggml_tensor * top = nullptr, * scores = nullptr;
         if (complete > 0) {
             auto * cache = ggml_view_2d(g.c(), s.index_cache, c.index_dim, complete, s.index_cache->nb[1], 0);
-            // Widen only the compressed index cache, on-device. F32 scoring avoids
-            // CPU/CUDA BF16 matvec input-rounding differences at the top-k boundary.
-            scores = ggml_mul_mat(g.c(), ggml_cast(g.c(), cache, GGML_TYPE_F32),
-                                        ggml_reshape_2d(g.c(), iq, c.index_dim, c.index_heads));
-            ggml_prec_set_acc(scores, GGML_PREC_F32);
-            ggml_set_name(scores, (p + "index.scores").c_str());
-            scores = ggml_relu(g.c(), scores);
-            scores = ggml_sum_rows(g.c(), ggml_cont(g.c(), ggml_transpose(g.c(), scores)));
-            scores = ggml_scale(g.c(), ggml_reshape_1d(g.c(), scores, complete), 1.0f / std::sqrt(float(c.index_dim)));
+            if (native_lightning_indexer()) {
+                auto * zero_mask = ggml_view_1d(g.c(), index_zero_mask, complete, 0);
+                scores = ggml_reshape_1d(g.c(), ggml_lightning_indexer(g.c(), iq,
+                    ggml_reshape_3d(g.c(), cache, c.index_dim, 1, complete), index_weights, zero_mask), complete);
+                ggml_set_name(scores, (p + "index.scores").c_str());
+            } else {
+                // Widen only the compressed index cache, on-device. F32 scoring avoids
+                // CPU/CUDA BF16 matvec input-rounding differences at the top-k boundary.
+                scores = ggml_mul_mat(g.c(), ggml_cast(g.c(), cache, GGML_TYPE_F32),
+                                            ggml_reshape_2d(g.c(), iq, c.index_dim, c.index_heads));
+                ggml_prec_set_acc(scores, GGML_PREC_F32);
+                ggml_set_name(scores, (p + "index.scores").c_str());
+                scores = ggml_relu(g.c(), scores);
+                scores = ggml_sum_rows(g.c(), ggml_cont(g.c(), ggml_transpose(g.c(), scores)));
+                scores = ggml_scale(g.c(), ggml_reshape_1d(g.c(), scores, complete), 1.0f / std::sqrt(float(c.index_dim)));
+            }
             top = ggml_cont(g.c(), ggml_top_k(g.c(), scores, std::min(c.top_blocks, complete)));
             ggml_set_name(top, (p + "index.top_k").c_str());
             g.add(top);
@@ -1559,17 +1602,27 @@ struct Engine::Impl {
                     auto * iq = ggml_cont(g.c(), ggml_view_3d(g.c(), index_queries, c.index_dim, c.index_heads, queries_count,
                         index_queries->nb[1], index_queries->nb[2], size_t(offset)*index_queries->nb[2]));
                     auto * compressed = ggml_view_2d(g.c(), state.index_cache, c.index_dim, blocks, state.index_cache->nb[1], 0);
-                    auto * scores = ggml_mul_mat(g.c(), ggml_cast(g.c(), compressed, GGML_TYPE_F32),
-                        ggml_reshape_2d(g.c(), iq, c.index_dim, c.index_heads*queries_count));
-                    ggml_prec_set_acc(scores, GGML_PREC_F32);
-                    scores = ggml_reshape_3d(g.c(), ggml_relu(g.c(), scores), blocks, c.index_heads, queries_count);
-                    scores = ggml_reshape_2d(g.c(), ggml_sum_rows(g.c(), ggml_cont(g.c(), ggml_permute(g.c(), scores, 1, 0, 2, 3))), blocks, queries_count);
-                    scores = ggml_scale(g.c(), scores, 1.0f/std::sqrt(float(c.index_dim)));
                     std::vector<float> completed(queries_count);
                     for (int i=0; i<queries_count; ++i) completed[i] = float((position+first+offset+i+1)/c.block_size);
-                    auto * eligible = ggml_sub(g.c(), ggml_repeat(g.c(), ggml_reshape_2d(g.c(), g.floats(completed), 1, queries_count), scores),
+                    auto * eligible = ggml_sub(g.c(),
+                        ggml_repeat_4d(g.c(), ggml_reshape_2d(g.c(), g.floats(completed), 1, queries_count), blocks, queries_count, 1, 1),
                         ggml_arange(g.c(), 0, float(blocks), 1));
-                    scores = ggml_add(g.c(), scores, ggml_log(g.c(), ggml_step(g.c(), eligible)));
+                    auto * causal_blocks = ggml_log(g.c(), ggml_step(g.c(), eligible));
+                    ggml_tensor * scores = nullptr;
+                    if (native_lightning_indexer()) {
+                        auto * w = queries_count == 1 ? index_weights : ggml_repeat_4d(g.c(), index_weights, c.index_heads, queries_count, 1, 1);
+                        scores = ggml_reshape_2d(g.c(), ggml_lightning_indexer(g.c(), iq,
+                            ggml_reshape_3d(g.c(), compressed, c.index_dim, 1, blocks), w,
+                            ggml_cast(g.c(), causal_blocks, GGML_TYPE_F16)), blocks, queries_count);
+                    } else {
+                        scores = ggml_mul_mat(g.c(), ggml_cast(g.c(), compressed, GGML_TYPE_F32),
+                            ggml_reshape_2d(g.c(), iq, c.index_dim, c.index_heads*queries_count));
+                        ggml_prec_set_acc(scores, GGML_PREC_F32);
+                        scores = ggml_reshape_3d(g.c(), ggml_relu(g.c(), scores), blocks, c.index_heads, queries_count);
+                        scores = ggml_reshape_2d(g.c(), ggml_sum_rows(g.c(), ggml_cont(g.c(), ggml_permute(g.c(), scores, 1, 0, 2, 3))), blocks, queries_count);
+                        scores = ggml_scale(g.c(), scores, 1.0f/std::sqrt(float(c.index_dim)));
+                        scores = ggml_add(g.c(), scores, causal_blocks);
+                    }
                     top = ggml_cont(g.c(), ggml_top_k(g.c(), scores, std::min(c.top_blocks, blocks)));
                     ggml_set_name(top, (p+"index.batch_top_k").c_str());
                     if (native_top_k_mask()) {
@@ -1927,17 +1980,27 @@ struct Engine::Impl {
                 const int blocks = (start + n) / c.block_size;
                 if (blocks) {
                     auto * compressed = ggml_view_2d(g.c(), state.index_cache, c.index_dim, blocks, state.index_cache->nb[1], 0);
-                    auto * scores = ggml_mul_mat(g.c(), ggml_cast(g.c(), compressed, GGML_TYPE_F32),
-                        ggml_reshape_2d(g.c(), iq, c.index_dim, c.index_heads * n));
-                    ggml_prec_set_acc(scores, GGML_PREC_F32);
-                    scores = ggml_reshape_3d(g.c(), ggml_relu(g.c(), scores), blocks, c.index_heads, n);
-                    scores = ggml_reshape_2d(g.c(), ggml_sum_rows(g.c(), ggml_cont(g.c(), ggml_permute(g.c(), scores, 1, 0, 2, 3))), blocks, n);
-                    scores = ggml_scale(g.c(), scores, 1.0f / std::sqrt(float(c.index_dim)));
                     std::vector<float> completed(n);
                     for (int i = 0; i < n; ++i) completed[i] = float((start + i + 1) / c.block_size);
-                    auto * eligible = ggml_sub(g.c(), ggml_repeat(g.c(), ggml_reshape_2d(g.c(), g.floats(completed), 1, n), scores),
+                    auto * eligible = ggml_sub(g.c(),
+                        ggml_repeat_4d(g.c(), ggml_reshape_2d(g.c(), g.floats(completed), 1, n), blocks, n, 1, 1),
                         ggml_arange(g.c(), 0, float(blocks), 1));
-                    scores = ggml_add(g.c(), scores, ggml_log(g.c(), ggml_step(g.c(), eligible)));
+                    auto * causal_blocks = ggml_log(g.c(), ggml_step(g.c(), eligible));
+                    ggml_tensor * scores = nullptr;
+                    if (native_lightning_indexer()) {
+                        auto * w = n == 1 ? index_weights : ggml_repeat_4d(g.c(), index_weights, c.index_heads, n, 1, 1);
+                        scores = ggml_reshape_2d(g.c(), ggml_lightning_indexer(g.c(), iq,
+                            ggml_reshape_3d(g.c(), compressed, c.index_dim, 1, blocks), w,
+                            ggml_cast(g.c(), causal_blocks, GGML_TYPE_F16)), blocks, n);
+                    } else {
+                        scores = ggml_mul_mat(g.c(), ggml_cast(g.c(), compressed, GGML_TYPE_F32),
+                            ggml_reshape_2d(g.c(), iq, c.index_dim, c.index_heads * n));
+                        ggml_prec_set_acc(scores, GGML_PREC_F32);
+                        scores = ggml_reshape_3d(g.c(), ggml_relu(g.c(), scores), blocks, c.index_heads, n);
+                        scores = ggml_reshape_2d(g.c(), ggml_sum_rows(g.c(), ggml_cont(g.c(), ggml_permute(g.c(), scores, 1, 0, 2, 3))), blocks, n);
+                        scores = ggml_scale(g.c(), scores, 1.0f / std::sqrt(float(c.index_dim)));
+                        scores = ggml_add(g.c(), scores, causal_blocks);
+                    }
                     seg.top = ggml_cont(g.c(), ggml_top_k(g.c(), scores, std::min(c.top_blocks, blocks)));
                     ggml_set_name(seg.top, (p + "index.batch_top_k").c_str());
                     g.output(seg.top);
@@ -2262,7 +2325,7 @@ struct Engine::Impl {
                 g.position_input = ggml_view_1d(g.c(), g.scalars, 1, 0);
                 g.qsa_padded = qsa_padded;
                 if (qsa_padded > 0) {
-                    g.block_mask = g.input(GGML_TYPE_F32, qsa_padded);
+                    g.block_mask = g.input(native_lightning_indexer() ? GGML_TYPE_F16 : GGML_TYPE_F32, qsa_padded);
                     ggml_set_output(g.block_mask);
                     if (native_top_k_mask()) g.extra_input = g.input(GGML_TYPE_I32, c.block_size);
                     else { g.open_input = g.input(GGML_TYPE_F32, qsa_padded); ggml_set_output(g.open_input); }
@@ -2329,7 +2392,13 @@ struct Engine::Impl {
                 if (g.block_mask) {
                     std::vector<float> bmask(size_t(qsa_padded), -INFINITY);
                     std::fill(bmask.begin(), bmask.begin() + std::min(complete, qsa_padded), 0.0f);
-                    g.put(g.block_mask, bmask.data(), bmask.size() * sizeof(float));
+                    if (g.block_mask->type == GGML_TYPE_F16) {
+                        std::vector<ggml_fp16_t> half(bmask.size());
+                        ggml_fp32_to_fp16_row(bmask.data(), half.data(), int64_t(bmask.size()));
+                        g.put(g.block_mask, half.data(), half.size() * sizeof(ggml_fp16_t));
+                    } else {
+                        g.put(g.block_mask, bmask.data(), bmask.size() * sizeof(float));
+                    }
                 }
                 if (g.open_input) {
                     std::vector<float> open(size_t(qsa_padded), 0.0f);
@@ -2380,7 +2449,10 @@ struct Engine::Impl {
             g.scalars = g.input(GGML_TYPE_I32, 3);
             g.position_input = ggml_view_1d(g.c(), g.scalars, 1, 0);
             g.qsa_padded = padded;
-            if (padded > 0) { g.block_mask = g.input(GGML_TYPE_F32, padded); ggml_set_output(g.block_mask); }
+            if (padded > 0) {
+                g.block_mask = g.input(native_lightning_indexer() ? GGML_TYPE_F16 : GGML_TYPE_F32, padded);
+                ggml_set_output(g.block_mask);
+            }
             if (finished < 0) g.token_input = g.input(GGML_TYPE_I32, 1);
         }
         ggml_tensor * h;
@@ -2460,7 +2532,18 @@ struct Engine::Impl {
             // Only whole blocks change the mask; upload it to every QSA segment.
             std::vector<float> mask(size_t(padded), -INFINITY);
             std::fill(mask.begin(), mask.begin() + std::min(complete, padded), 0.0f);
-            for (auto & seg : hybrid.segments) if (seg.g->block_mask) seg.g->put(seg.g->block_mask, mask.data(), mask.size() * sizeof(float));
+            std::vector<ggml_fp16_t> half;
+            for (auto & seg : hybrid.segments) if (seg.g->block_mask) {
+                if (seg.g->block_mask->type == GGML_TYPE_F16) {
+                    if (half.empty()) {
+                        half.resize(mask.size());
+                        ggml_fp32_to_fp16_row(mask.data(), half.data(), int64_t(mask.size()));
+                    }
+                    seg.g->put(seg.g->block_mask, half.data(), half.size() * sizeof(ggml_fp16_t));
+                } else {
+                    seg.g->put(seg.g->block_mask, mask.data(), mask.size() * sizeof(float));
+                }
+            }
             hybrid.complete = complete;
         }
         const auto block = rope_entry(sparse ? position / c.block_size * c.block_size : 0);
