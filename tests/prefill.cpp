@@ -145,7 +145,12 @@ int main(int argc, char ** argv) {
             bool poisoned=false;
             try { tiny.decode(1); } catch(const std::runtime_error &) { poisoned=true; }
             require(poisoned,"Failed prefill did not poison partial state");
-            tiny.reset(); engine.reset(); close(engine.decode(1),tiny.decode(1),0);
+            // `engine` runs with ProfileMode::Nodes (fusion disabled); `pressured`
+            // and `tiny` share ProfileMode::Phases, so recovery stays bit-exact.
+            pressured.reset(); tiny.reset(); engine.reset();
+            const auto recovered = tiny.decode(1);
+            close(pressured.decode(1), recovered, 0);
+            close(engine.decode(1), recovered, gpu ? 1e-4f : 0.f);
         }
         if (gpu) {
             // Hybrid batches: batched GPU sublayers with resident weights and CPU

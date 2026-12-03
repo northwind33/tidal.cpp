@@ -798,13 +798,20 @@ struct Engine::Impl {
         return combine(g, h, mm(g, p + "ffn.down", v), mixed.inject);
     }
     ggml_tensor * moe(Graph & g, ggml_tensor * x, const std::string & p) {
+        // Match ggml's fused topk-moe, gate/up/SwiGLU (+ shared expert), and weighted reduction patterns.
         auto * probabilities = ggml_soft_max(g.c(), mm(g, p + "router", x));
-        auto * ids = ggml_cont(g.c(), ggml_top_k(g.c(), probabilities, c.experts_used));
+        auto * probs_reshaped = ggml_reshape_3d(g.c(), probabilities, 1, c.experts, 1);
+        auto * ids = ggml_argsort_top_k(g.c(), probabilities, c.experts_used);
         ggml_set_name(ids, (p + "expert_ids").c_str());
-        auto * selected = ggml_reshape_1d(g.c(), ggml_get_rows(g.c(),
-            ggml_reshape_2d(g.c(), probabilities, 1, c.experts), ids), c.experts_used);
-        if (c.norm_topk) selected = ggml_div(g.c(), selected, ggml_sum_rows(g.c(), selected));
+        auto * selected = ggml_get_rows(g.c(), probs_reshaped, ids);
+        if (c.norm_topk) {
+            selected = ggml_reshape_2d(g.c(), selected, c.experts_used, 1);
+            auto * sum = ggml_clamp(g.c(), ggml_sum_rows(g.c(), selected), 1e-20f, INFINITY);
+            selected = ggml_div(g.c(), selected, sum);
+            selected = ggml_reshape_3d(g.c(), selected, 1, c.experts_used, 1);
+        }
         ggml_set_name(selected, (p + "routing_weights").c_str());
+        ggml_build_forward_expand(g.graph, selected);
         auto expert_mm = [&](const char * name, ggml_tensor * input) {
             auto * out = ggml_mul_mat_id(g.c(), weight(p + name), input, ids);
             // The pinned CUDA MUL_MAT_ID rejects GGML_PREC_F32 overrides;
@@ -812,16 +819,22 @@ struct Engine::Impl {
             ggml_set_name(out, (p + name).c_str());
             return out;
         };
-        x = ggml_reshape_3d(g.c(), x, c.hidden, 1, 1);
-        auto * active = ggml_mul(g.c(), ggml_silu(g.c(), expert_mm("gate_exps", x)), expert_mm("up_exps", x));
-        auto * outputs = expert_mm("down_exps", active);
-        auto * weighted = ggml_mul(g.c(), outputs, ggml_reshape_3d(g.c(), selected, 1, c.experts_used, 1));
-        auto * result = ggml_view_1d(g.c(), weighted, c.hidden, 0);
-        for (int i = 1; i < c.experts_used; ++i)
-            result = ggml_add(g.c(), result, ggml_view_1d(g.c(), weighted, c.hidden, size_t(i) * weighted->nb[1]));
+        auto * input = ggml_reshape_3d(g.c(), x, c.hidden, 1, 1);
+        auto * active = ggml_swiglu_split(g.c(), expert_mm("gate_exps", input), expert_mm("up_exps", input));
+        ggml_build_forward_expand(g.graph, active);
+        ggml_tensor * shared_active = nullptr;
         if (c.shared_ffn) {
-            auto * shared = ggml_swiglu_split(g.c(), mm(g, p + "shared.gate", x), mm(g, p + "shared.up", x));
-            shared = mm(g, p + "shared.down", shared);
+            shared_active = ggml_swiglu_split(g.c(), mm(g, p + "shared.gate", x), mm(g, p + "shared.up", x));
+            ggml_build_forward_expand(g.graph, shared_active);
+        }
+        auto * outputs = expert_mm("down_exps", active);
+        auto * weighted = ggml_mul(g.c(), outputs, selected);
+        auto * result = ggml_view_2d(g.c(), weighted, c.hidden, 1, weighted->nb[2], 0);
+        for (int i = 1; i < c.experts_used; ++i)
+            result = ggml_add(g.c(), result, ggml_view_2d(g.c(), weighted, c.hidden, 1,
+                                                          weighted->nb[2], size_t(i) * weighted->nb[1]));
+        if (shared_active) {
+            auto * shared = mm(g, p + "shared.down", shared_active);
             auto * gate = ggml_sigmoid(g.c(), mm(g, p + "shared_gate", x));
             result = ggml_add(g.c(), result, ggml_mul(g.c(), shared, gate));
         }
@@ -1172,26 +1185,37 @@ struct Engine::Impl {
     ggml_tensor * batch_moe(Graph & g, ggml_tensor * x, const std::string & p) {
         const int64_t count = x->ne[1];
         auto * probabilities = ggml_soft_max(g.c(), mm(g, p + "router", x));
-        auto * ids = ggml_cont(g.c(), ggml_top_k(g.c(), probabilities, c.experts_used));
+        auto * probs_reshaped = ggml_reshape_3d(g.c(), probabilities, 1, c.experts, count);
+        auto * ids = ggml_argsort_top_k(g.c(), probabilities, c.experts_used);
         ggml_set_name(ids, (p + "expert_ids").c_str());
-        auto * selected = ggml_reshape_2d(g.c(), ggml_get_rows(g.c(),
-            ggml_reshape_3d(g.c(), probabilities, 1, c.experts, count), ids), c.experts_used, count);
-        if (c.norm_topk) selected = ggml_div(g.c(), selected, ggml_sum_rows(g.c(), selected));
+        auto * selected = ggml_get_rows(g.c(), probs_reshaped, ids);
+        if (c.norm_topk) {
+            selected = ggml_reshape_2d(g.c(), selected, c.experts_used, count);
+            auto * sum = ggml_clamp(g.c(), ggml_sum_rows(g.c(), selected), 1e-20f, INFINITY);
+            selected = ggml_div(g.c(), selected, sum);
+            selected = ggml_reshape_3d(g.c(), selected, 1, c.experts_used, count);
+        }
+        ggml_build_forward_expand(g.graph, selected);
         auto expert_mm = [&](const char * name, ggml_tensor * input) {
             auto * out = ggml_mul_mat_id(g.c(), weight(p + name), input, ids);
             ggml_set_name(out, (p + name).c_str()); return out;
         };
         auto * input = ggml_reshape_3d(g.c(), x, c.hidden, 1, count);
-        auto * active = ggml_mul(g.c(), ggml_silu(g.c(), expert_mm("gate_exps", input)), expert_mm("up_exps", input));
+        auto * active = ggml_swiglu_split(g.c(), expert_mm("gate_exps", input), expert_mm("up_exps", input));
+        ggml_build_forward_expand(g.graph, active);
+        ggml_tensor * shared_active = nullptr;
+        if (c.shared_ffn) {
+            shared_active = ggml_swiglu_split(g.c(), mm(g, p + "shared.gate", x), mm(g, p + "shared.up", x));
+            ggml_build_forward_expand(g.graph, shared_active);
+        }
         auto * outputs = expert_mm("down_exps", active);
-        auto * weighted = ggml_mul(g.c(), outputs, ggml_reshape_3d(g.c(), selected, 1, c.experts_used, count));
+        auto * weighted = ggml_mul(g.c(), outputs, selected);
         auto * result = ggml_view_2d(g.c(), weighted, c.hidden, count, weighted->nb[2], 0);
         for (int i = 1; i < c.experts_used; ++i)
             result = ggml_add(g.c(), result, ggml_view_2d(g.c(), weighted, c.hidden, count,
                                                        weighted->nb[2], size_t(i) * weighted->nb[1]));
-        if (c.shared_ffn) {
-            auto * shared = ggml_swiglu_split(g.c(), mm(g, p + "shared.gate", x), mm(g, p + "shared.up", x));
-            shared = mm(g, p + "shared.down", shared);
+        if (shared_active) {
+            auto * shared = mm(g, p + "shared.down", shared_active);
             auto * gate = ggml_sigmoid(g.c(), mm(g, p + "shared_gate", x));
             result = ggml_add(g.c(), result, ggml_mul(g.c(), shared, gate));
         }
